@@ -1,0 +1,19 @@
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+dist/
+build/
+*.egg-info/
+.env
+.env.*
+
+# Locally installed AI tool skill folders
+.claude/
+.cursor/
+.agent/
+
+# Generated runtime exports (keep directory via .gitkeep)
+output/*
+!output/.gitkeep
