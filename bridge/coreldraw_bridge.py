@@ -10,8 +10,11 @@ from pathlib import Path
 from typing import Any
 
 BASE_DIR = Path(__file__).resolve().parent.parent
-FONTS_DIR = BASE_DIR / "fonts"
-OUTPUT_DIR = BASE_DIR / "output"
+if str(BASE_DIR) not in sys.path:
+    sys.path.insert(0, str(BASE_DIR))
+
+from config import FONTS_DIR, OUTPUT_DIR, UPLOADS_DIR
+from security import resolve_safe_path, validate_safe_filename
 
 CDR_MILLIMETER = 3
 CDR_ALIGNMENT_MAP = {
@@ -57,6 +60,11 @@ def _cmyk_01_to_100(cmyk: list[float]) -> tuple[int, int, int, int]:
     return tuple(max(0, min(100, round(v))) for v in vals)  # type: ignore[return-value]
 
 
+def _resolve_blueprint_asset(fpath: str) -> Path:
+    """Resolve raster asset references from blueprints safely inside OUTPUT_DIR or UPLOADS_DIR."""
+    return resolve_safe_path(fpath, [OUTPUT_DIR, UPLOADS_DIR], default_root=OUTPUT_DIR)
+
+
 def _validate_blueprint(blueprint: dict[str, Any]) -> tuple[list[str], list[str]]:
     """Validate blueprint structure, image assets, and referenced font files."""
     errors: list[str] = []
@@ -75,14 +83,18 @@ def _validate_blueprint(blueprint: dict[str, Any]) -> tuple[list[str], list[str]
         ltype = layer.get("type")
         if ltype == "raster_image":
             fpath = layer.get("file_path")
-            if not fpath or not Path(fpath).is_file():
-                errors.append(f"Layer[{idx}] raster_image file_path not found: {fpath}")
-        elif ltype not in ("vector_rect", "vector_text"):
+            if not fpath or fpath == "remote_image":
+                continue
+            try:
+                _resolve_blueprint_asset(str(fpath))
+            except Exception as exc:
+                errors.append(f"Layer[{idx}] raster_image file_path invalid or missing ({exc}).")
+        elif ltype not in ("vector_rect", "vector_text", "vector_qr", "spot_finish"):
             warnings.append(f"Layer[{idx}] uses non-standard type '{ltype}'.")
 
     for font_name in blueprint.get("fonts_used", []):
         if not (FONTS_DIR / font_name).is_file():
-            warnings.append(f"Font '{font_name}' not found in {FONTS_DIR}; ensure it is installed in Windows Fonts.")
+            warnings.append(f"Font '{font_name}' not found in fonts/; ensure it is installed in Windows Fonts.")
 
     return errors, warnings
 
@@ -91,19 +103,29 @@ def reconstruct_cdr_from_blueprint(
     blueprint_path: str | Path,
     output_cdr_path: str | Path | None = None,
     dry_run: bool = False,
+    *,
+    sandbox_output_only: bool = False,
 ) -> dict[str, Any]:
     """Reconstruct a native layered CorelDRAW (.cdr) file via COM or execute a cross-platform dry-run."""
-    bp_path = Path(blueprint_path).resolve()
-    if not bp_path.is_file():
-        raise FileNotFoundError(f"Blueprint JSON not found: {bp_path}")
+    allowed_roots = [OUTPUT_DIR]
+    bp_path = resolve_safe_path(str(blueprint_path), allowed_roots, default_root=OUTPUT_DIR)
+    if bp_path.suffix.lower() != ".json":
+        raise ValueError("blueprint_path must point to a .json blueprint file inside output/.")
 
     blueprint = json.loads(bp_path.read_text(encoding="utf-8"))
-    design_id = blueprint.get("design_id", bp_path.stem.replace("_blueprint", ""))
-    cdr_target = (
-        Path(output_cdr_path).resolve()
-        if output_cdr_path
-        else (bp_path.parent / f"{design_id}.cdr").resolve()
-    )
+    raw_id = str(blueprint.get("design_id") or bp_path.stem.replace("_blueprint", ""))
+    design_id = validate_safe_filename(raw_id) if raw_id else bp_path.stem.replace("_blueprint", "")
+    if output_cdr_path:
+        cdr_target = resolve_safe_path(
+            str(output_cdr_path),
+            allowed_roots,
+            default_root=OUTPUT_DIR,
+            allow_missing=True,
+        )
+        if cdr_target.suffix.lower() != ".cdr":
+            raise ValueError("output_cdr_path must use a .cdr extension inside output/.")
+    else:
+        cdr_target = (bp_path.parent / f"{design_id}.cdr").resolve()
     dryrun_log_path = (bp_path.parent / f"{design_id}_cdr_dryrun.json").resolve()
 
     errors, warnings = _validate_blueprint(blueprint)
@@ -191,7 +213,10 @@ def reconstruct_cdr_from_blueprint(
                 target_layer = cdr_layers.get(op["layer_name"]) or active_page.ActiveLayer
                 coords = op["corel_coords"]
                 if op["type"] == "raster_image":
-                    target_layer.Import(str(Path(op["file_path"]).resolve()))
+                    if str(op["file_path"]) == "remote_image":
+                        continue
+                    resolved_asset = _resolve_blueprint_asset(str(op["file_path"]))
+                    target_layer.Import(str(resolved_asset))
                     shape = doc.SelectionRange.FirstShape
                     if shape is not None:
                         shape.SetSize(coords["width_mm"], coords["height_mm"])
@@ -226,8 +251,13 @@ def reconstruct_cdr_from_blueprint(
             doc.SaveAs(str(cdr_target))
             return {
                 "status": "cdr_saved",
-                "blueprint_path": str(bp_path),
-                "cdr_path": str(cdr_target),
+                "blueprint_filename": bp_path.name,
+                "cdr_filename": cdr_target.name,
+                **(
+                    {}
+                    if sandbox_output_only
+                    else {"blueprint_path": str(bp_path), "cdr_path": str(cdr_target)}
+                ),
                 "layers_created": LAYER_ORDER,
                 "operations_executed": len(converted_ops),
                 "bleed_guides_mm": bleed_guides,
@@ -240,8 +270,17 @@ def reconstruct_cdr_from_blueprint(
     # Dry-run execution log
     dryrun_payload = {
         "status": "dry_run_ok",
-        "blueprint_path": str(bp_path),
-        "target_cdr_path": str(cdr_target),
+        "blueprint_filename": bp_path.name,
+        "target_cdr_filename": cdr_target.name,
+        "dryrun_log_filename": dryrun_log_path.name,
+        **(
+            {}
+            if sandbox_output_only
+            else {
+                "blueprint_path": str(bp_path),
+                "target_cdr_path": str(cdr_target),
+            }
+        ),
         "page": page,
         "bleed_guides_mm": bleed_guides,
         "layers_order": LAYER_ORDER,
@@ -251,7 +290,8 @@ def reconstruct_cdr_from_blueprint(
         "fallback_reason": fallback_reason,
     }
     dryrun_log_path.write_text(json.dumps(dryrun_payload, indent=2, ensure_ascii=False), encoding="utf-8")
-    dryrun_payload["dryrun_log_path"] = str(dryrun_log_path)
+    if not sandbox_output_only:
+        dryrun_payload["dryrun_log_path"] = str(dryrun_log_path)
     return dryrun_payload
 
 

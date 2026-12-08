@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Optional
 
-from engine import PrintDesignEngine
+from engine import get_engine
 from templates import PrepressValidationResponse
 
 
@@ -15,7 +15,7 @@ def validate_prepress(
     expected_height_mm: Optional[float] = None,
 ) -> PrepressValidationResponse:
     """Validate a generated PDF against Maharashtra commercial prepress standards."""
-    return PrintDesignEngine().validate_prepress(
+    return get_engine().validate_prepress(
         filename=filename,
         expected_bleed_mm=expected_bleed_mm,
         expected_width_mm=expected_width_mm,

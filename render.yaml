@@ -6,8 +6,18 @@ services:
     plan: free
     healthCheckPath: /health
     envVars:
+      - key: ENVIRONMENT
+        value: "production"
       - key: PUBLIC_BASE_URL
         sync: false
+      - key: API_AUTH_TOKEN
+        generateValue: true
+      - key: MCP_AUTH_TOKEN
+        generateValue: true
+      - key: CORS_ALLOWED_ORIGINS
+        sync: false
+      - key: RATE_LIMIT_RPM
+        value: "60"
       - key: GEMINI_API_KEY
         sync: false
       - key: OUTPUT_RETENTION_HOURS

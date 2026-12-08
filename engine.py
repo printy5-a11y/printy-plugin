@@ -38,7 +38,13 @@ try:
 except Exception:
     segno = None  # type: ignore[assignment]
 
+from config import BASE_DIR, FONTS_DIR, OUTPUT_DIR, UPLOADS_DIR
 from face_detector import detect_faces_and_safe_zones, generate_clean_background
+from security import (
+    resolve_safe_path,
+    safe_load_image_bytes,
+    validate_safe_filename,
+)
 from templates import (
     CARD_ARCHETYPES,
     TEMPLATES,
@@ -52,10 +58,6 @@ from templates import (
 from vision_qa import inspect_design_visuals, render_pdf_preview
 
 logger = logging.getLogger(__name__)
-
-BASE_DIR = Path(__file__).resolve().parent
-FONTS_DIR = BASE_DIR / "fonts"
-OUTPUT_DIR = BASE_DIR / "output"
 
 FONT_DOWNLOAD_URLS: dict[str, str] = {
     "NotoSans-Regular.ttf": (
@@ -525,20 +527,8 @@ class PrintDesignEngine:
         target_dpi: int = 300,
         save_png_path: Optional[Path] = None,
     ) -> ImageReader:
-        """Fetch/open an image, cover-crop to bleed ratio at target DPI (300 paper / 150 flex), and convert to CMYK."""
-        if source.startswith(("http://", "https://")):
-            with httpx.Client(follow_redirects=True, timeout=25.0) as client:
-                resp = client.get(source)
-                resp.raise_for_status()
-                if len(resp.content) > 30 * 1024 * 1024:
-                    raise ValueError("Background image exceeds 30 MB limit.")
-                raw_bytes = io.BytesIO(resp.content)
-        else:
-            local_path = Path(source)
-            if not local_path.is_file():
-                raise FileNotFoundError(f"Background image not found: {source}")
-            raw_bytes = io.BytesIO(local_path.read_bytes())
-
+        """Fetch/open an image via SSRF & path guards, cover-crop at target DPI, and convert to CMYK."""
+        raw_bytes = io.BytesIO(safe_load_image_bytes(source))
         img = Image.open(raw_bytes)
         img = ImageOps.exif_transpose(img)
 
@@ -596,20 +586,8 @@ class PrintDesignEngine:
         bottom_feather: bool = True,
         save_png_path: Optional[Path] = None,
     ) -> tuple[ImageReader, tuple[int, int]]:
-        """Load subject cutout as lossless RGBA PNG (optionally removing BG and feathering bottom 18%)."""
-        if source.startswith(("http://", "https://")):
-            with httpx.Client(follow_redirects=True, timeout=25.0) as client:
-                resp = client.get(source)
-                resp.raise_for_status()
-                if len(resp.content) > 30 * 1024 * 1024:
-                    raise ValueError("Subject photo exceeds 30 MB limit.")
-                raw_bytes = io.BytesIO(resp.content)
-        else:
-            local_path = Path(source)
-            if not local_path.is_file():
-                raise FileNotFoundError(f"Subject photo not found: {source}")
-            raw_bytes = io.BytesIO(local_path.read_bytes())
-
+        """Load subject cutout securely as lossless RGBA PNG (optional BG removal & bottom 18% feather)."""
+        raw_bytes = io.BytesIO(safe_load_image_bytes(source))
         img = Image.open(raw_bytes)
         img = ImageOps.exif_transpose(img).convert("RGBA")
 
@@ -988,17 +966,7 @@ class PrintDesignEngine:
 
     @staticmethod
     def _load_thumbnail_cmyk(source: str, target_w_pt: float, target_h_pt: float, dpi: int = 300) -> ImageReader:
-        if source.startswith(("http://", "https://")):
-            with httpx.Client(follow_redirects=True, timeout=20.0) as client:
-                resp = client.get(source)
-                resp.raise_for_status()
-                raw_bytes = io.BytesIO(resp.content)
-        else:
-            local_path = Path(source)
-            if not local_path.is_file():
-                raise FileNotFoundError(f"Thumbnail/showcase image not found: {source}")
-            raw_bytes = io.BytesIO(local_path.read_bytes())
-
+        raw_bytes = io.BytesIO(safe_load_image_bytes(source))
         img = ImageOps.exif_transpose(Image.open(raw_bytes))
         px_w = max(80, round((target_w_pt / 72.0) * float(dpi)))
         px_h = max(80, round((target_h_pt / 72.0) * float(dpi)))
@@ -1058,7 +1026,11 @@ class PrintDesignEngine:
                     "layer_name": "Layer 2 - Product Showcase",
                     "type": "raster_image",
                     "role": role,
-                    "file_path": str(img_source),
+                    "file_path": (
+                        "remote_image"
+                        if str(img_source).lower().startswith(("http://", "https://"))
+                        else Path(img_source).name
+                    ),
                     "x_mm": round((x - trim_x0) / mm, 2),
                     "y_mm": round((trim_y1 - (y_bottom + h)) / mm, 2),
                     "width_mm": round(w / mm, 2),
@@ -3540,17 +3512,6 @@ class PrintDesignEngine:
         Layer 4: Native editable vector text (Devanagari >=1.55x leading, 0 tracking; K:100 <18pt).
         """
         assert req.subject_photo_path is not None
-        face_report = detect_faces_and_safe_zones(req.subject_photo_path)
-        resolved_zone = self._resolve_text_zone(req.subject_position, req.text_zone)
-        if req.text_zone == "auto" and face_report.get("faces_detected", 0) > 0:
-            # If user kept default bottom-center and detected face is very high/low, keep face clearance intact
-            rec = face_report.get("recommended_text_zone", "top")
-            if req.subject_position == "center" and rec in ("top", "bottom", "left", "right"):
-                resolved_zone = "split" if rec in ("top", "bottom") else rec
-
-        pad = max(6.0 * mm, min(trim_w, trim_h) * 0.065)
-
-        # ---- LAYER 2: Untouched Zero-Drift Subject Cutout ----
         recorder = _BLUEPRINT_RECORDER.get()
         subject_png_save = (
             Path(recorder["subject_png_path"])
@@ -3563,6 +3524,18 @@ class PrintDesignEngine:
             bottom_feather=req.subject_bottom_feather,
             save_png_path=subject_png_save,
         )
+        detect_source = str(subject_png_save) if (subject_png_save is not None and subject_png_save.is_file()) else req.subject_photo_path
+        face_report = detect_faces_and_safe_zones(detect_source)
+        resolved_zone = self._resolve_text_zone(req.subject_position, req.text_zone)
+        if req.text_zone == "auto" and face_report.get("faces_detected", 0) > 0:
+            # If user kept default bottom-center and detected face is very high/low, keep face clearance intact
+            rec = face_report.get("recommended_text_zone", "top")
+            if req.subject_position == "center" and rec in ("top", "bottom", "left", "right"):
+                resolved_zone = "split" if rec in ("top", "bottom") else rec
+
+        pad = max(6.0 * mm, min(trim_w, trim_h) * 0.065)
+
+        # ---- LAYER 2: Untouched Zero-Drift Subject Cutout ----
         aspect = float(src_w) / float(max(1, src_h))
 
         if req.subject_position == "left":
@@ -3629,7 +3602,7 @@ class PrintDesignEngine:
                     {
                         "layer_name": "Layer 2 - Subject Cutout",
                         "type": "raster_image",
-                        "file_path": str(subject_png_save.resolve()),
+                        "file_path": subject_png_save.name,
                         "x_mm": round((draw_x - trim_x0) / mm, 2),
                         "y_mm": round((trim_y1 - (draw_y + draw_h)) / mm, 2),
                         "width_mm": round(draw_w / mm, 2),
@@ -4115,7 +4088,7 @@ class PrintDesignEngine:
                         "page": 1,
                         "layer_name": "Layer 1 - Raster BG",
                         "type": "raster_image",
-                        "file_path": str(bg_sidecar_png.resolve()),
+                        "file_path": bg_sidecar_png.name,
                         "x_mm": round(-req.bleed_mm, 2),
                         "y_mm": round(-req.bleed_mm, 2),
                         "width_mm": round(trim_w_mm + 2.0 * req.bleed_mm, 2),
@@ -4334,14 +4307,14 @@ class PrintDesignEngine:
         expected_height_mm: Optional[float] = None,
     ) -> PrepressValidationResponse:
         """Audit a generated PDF for TrimBox, BleedBox, CMYK inks, 100% K crop marks, and embedded fonts."""
-        candidate = Path(filename)
-        if not candidate.is_absolute() and "/" not in filename and "\\" not in filename:
-            target = (self.output_dir / filename).resolve()
-        else:
-            target = candidate.resolve()
-
-        if not target.is_file():
-            raise FileNotFoundError(f"PDF file not found for prepress audit: {filename}")
+        clean_name = validate_safe_filename(Path(filename).name) if ("/" not in filename and "\\" not in filename) else filename
+        target = resolve_safe_path(
+            clean_name,
+            [self.output_dir],
+            default_root=self.output_dir,
+        )
+        if target.suffix.lower() != ".pdf":
+            raise ValueError("Prepress validation only accepts .pdf files.")
 
         reader = PdfReader(str(target))
         page_count = len(reader.pages)
@@ -4678,3 +4651,14 @@ class PrintDesignEngine:
             errors=errors,
             summary=summary,
         )
+
+
+_ENGINE_SINGLETON: Optional[PrintDesignEngine] = None
+
+
+def get_engine() -> PrintDesignEngine:
+    """Return a shared PrintDesignEngine instance so REST and MCP share cached font tables cleanly."""
+    global _ENGINE_SINGLETON
+    if _ENGINE_SINGLETON is None:
+        _ENGINE_SINGLETON = PrintDesignEngine()
+    return _ENGINE_SINGLETON

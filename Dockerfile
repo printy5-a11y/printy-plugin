@@ -14,7 +14,7 @@ COPY fonts/ ./fonts/
 COPY scripts/ ./scripts/
 COPY skills/ ./skills/
 COPY bridge/ ./bridge/
-COPY templates.py engine.py prepress.py vision_qa.py face_detector.py batch_engine.py main.py mcp_server.py install_skills.py ./
+COPY config.py security.py templates.py engine.py prepress.py vision_qa.py face_detector.py batch_engine.py main.py mcp_server.py install_skills.py ./
 
 RUN python scripts/download_fonts.py && mkdir -p /app/output
 

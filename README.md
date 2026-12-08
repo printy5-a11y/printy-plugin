@@ -132,11 +132,11 @@ Example `POST /generate-design` payload:
 
 ## AI Platform Integrations
 
-### 1. ChatGPT (Custom GPT Actions)
-1. Deploy the FastAPI service (Render / Railway / Fly.io) and set `PUBLIC_BASE_URL=https://your-service.onrender.com`.
-2. Open **Explore GPTs -> Create -> Configure -> Actions -> Create new action**.
-3. Click **Import from URL** and enter `https://your-service.onrender.com/openapi.json`.
-4. ChatGPT will automatically discover `list_print_templates`, `generate_print_design`, and return clickable `pdf_download_url` and `zip_download_url` links.
+### 1. ChatGPT Integrations (Remote MCP, Responses API & Custom GPT Actions)
+See [CHATGPT_MCP_SETUP.md](CHATGPT_MCP_SETUP.md) for separate, detailed setup guides for:
+- **ChatGPT Remote MCP Connector** (`https://printy-plugin.onrender.com/mcp` + Bearer `MCP_AUTH_TOKEN`)
+- **OpenAI Responses API Remote MCP** (`type: "mcp"` pointing to `/mcp`)
+- **ChatGPT Custom GPT Actions (REST/OpenAPI)** (`https://printy-plugin.onrender.com/openapi.json` + Bearer `API_AUTH_TOKEN`)
 
 ### 2. Gemini (Function Calling)
 Use `/openapi.json` (`POST /generate-design` and `GET /templates` schemas) to declare `generate_print_design` and `list_print_templates` tools in the Gemini API (`google-genai`), and forward tool calls to your deployed endpoint.
@@ -169,12 +169,15 @@ Or to run standalone FastMCP over Streamable HTTP on port `8001`:
 ```
 
 #### Remote MCP (Zero Local Setup for Public Users)
-Once deployed (see [deploy/REMOTE_MCP_SETUP.md](deploy/REMOTE_MCP_SETUP.md)), anyone can connect directly via HTTP URL without installing Python:
+See [DEPLOYMENT.md](DEPLOYMENT.md), [SECURITY.md](SECURITY.md), and [CHATGPT_MCP_SETUP.md](CHATGPT_MCP_SETUP.md). Configure environment variables using [`.env.example`](.env.example), then connect via Streamable HTTP + Bearer auth:
 ```json
 {
   "mcpServers": {
     "print-design-plugin": {
-      "url": "https://your-domain.com/mcp"
+      "url": "https://printy-plugin.onrender.com/mcp",
+      "headers": {
+        "Authorization": "Bearer <YOUR_MCP_AUTH_TOKEN>"
+      }
     }
   }
 }

@@ -12,7 +12,9 @@ from typing import Any, Optional
 
 from pypdf import PdfWriter
 
-from engine import FONTS_DIR, OUTPUT_DIR, PrintDesignEngine
+from config import get_config
+from engine import FONTS_DIR, OUTPUT_DIR, UPLOADS_DIR, get_engine
+from security import get_allowed_input_roots, resolve_safe_path
 from templates import DesignRequest, resolve_page_spec
 
 DEFAULT_CAMPAIGN_SIZES: list[str] = [
@@ -100,8 +102,11 @@ def generate_multi_size_campaign(
     base_url: str = "",
 ) -> dict[str, Any]:
     """Generate a cohesive multi-size print + flex + social campaign and bundle into one ZIP."""
+    cfg = get_config()
     sizes = target_sizes if target_sizes else list(DEFAULT_CAMPAIGN_SIZES)
-    engine = PrintDesignEngine()
+    if len(sizes) > cfg.max_campaign_sizes:
+        raise ValueError(f"target_sizes cannot exceed {cfg.max_campaign_sizes} variants per request.")
+    engine = get_engine()
 
     _, base_w_mm, base_h_mm, _ = resolve_page_spec(
         str(base_request.get("size", "A5")),
@@ -175,23 +180,31 @@ def generate_vdp_batch(
     base_url: str = "",
 ) -> dict[str, Any]:
     """Generate personalized Variable Data Printing (VDP) PDFs from records or UTF-8 CSV."""
+    cfg = get_config()
     rows: list[dict[str, Any]] = []
     if records:
+        if len(records) > cfg.max_vdp_records:
+            raise ValueError(f"VDP batch exceeds maximum {cfg.max_vdp_records} records per request.")
         rows = [dict(r) for r in records]
     elif csv_path:
-        src = Path(csv_path).resolve()
-        if not src.is_file():
-            raise FileNotFoundError(f"VDP CSV file not found: {src}")
+        src = resolve_safe_path(csv_path, get_allowed_input_roots(), default_root=UPLOADS_DIR)
+        if src.suffix.lower() != ".csv":
+            raise ValueError("VDP csv_path must reference a .csv file.")
+        if src.stat().st_size > cfg.max_upload_bytes:
+            raise ValueError("CSV file exceeds maximum allowed size.")
         with src.open("r", encoding="utf-8-sig", newline="") as fh:
             reader = csv.DictReader(fh)
-            rows = [dict(row) for row in reader]
+            for row in reader:
+                rows.append(dict(row))
+                if len(rows) > cfg.max_vdp_records:
+                    raise ValueError(f"VDP CSV exceeds maximum {cfg.max_vdp_records} rows per batch.")
     else:
         raise ValueError("Provide either 'records' (list of dicts) or 'csv_path' for VDP batch generation.")
 
     if not rows:
         raise ValueError("VDP dataset contains 0 records.")
 
-    engine = PrintDesignEngine()
+    engine = get_engine()
     batch_id = uuid.uuid4().hex[:8]
     zip_filename = f"vdp_batch_{batch_id}.zip"
     zip_path = OUTPUT_DIR / zip_filename

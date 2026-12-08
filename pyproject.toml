@@ -34,12 +34,14 @@ print-design-skills = "install_skills:main"
 [tool.setuptools]
 py-modules = [
     "batch_engine",
+    "config",
     "engine",
     "face_detector",
     "install_skills",
     "main",
     "mcp_server",
     "prepress",
+    "security",
     "templates",
     "vision_qa",
 ]

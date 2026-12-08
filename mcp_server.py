@@ -15,20 +15,22 @@ from batch_engine import (
     generate_vdp_batch as _run_vdp_batch,
 )
 from bridge.coreldraw_bridge import reconstruct_cdr_from_blueprint
-from engine import OUTPUT_DIR, PrintDesignEngine, assess_face_drift_risk
+from config import OUTPUT_DIR, UPLOADS_DIR, configure_logging, get_config
+from engine import assess_face_drift_risk, get_engine
+from security import _STRICT_REMOTE_IO, resolve_safe_path, validate_safe_filename
 from templates import CARD_ARCHETYPES, TEMPLATES, DesignRequest
+
+configure_logging()
 
 mcp = FastMCP(
     name="ai-print-ready-design-plugin",
     instructions=(
-        "Use list_print_templates to inspect available designer-grade CMYK layout templates, "
-        "generate_print_design to create a 100% editable CMYK vector PDF (with bleed, "
-        "100% K crop marks, and bundled TrueType fonts) ready for CorelDRAW and Adobe Illustrator, "
-        "and validate_prepress to audit any generated PDF before printing."
+        "Use list_print_templates to inspect available designer-grade CMYK layout templates and business card archetypes, "
+        "generate_print_design to create a 100% editable CMYK vector PDF (with bleed, 100% K crop marks, and bundled "
+        "TrueType fonts) ready for CorelDRAW and Adobe Illustrator, and validate_prepress to audit any generated PDF "
+        "inside output/ before printing."
     ),
 )
-
-_engine = PrintDesignEngine()
 
 
 @mcp.tool(
@@ -260,25 +262,25 @@ def generate_print_design(
         finish_type=finish_type,
         filename_prefix=filename_prefix,
     )
-    public_base_url = os.getenv("PUBLIC_BASE_URL", "").strip().rstrip("/")
-    result = _engine.generate(req, base_url=public_base_url)
-    payload = result.model_dump()
-    payload["pdf_local_path"] = str((OUTPUT_DIR / result.pdf_filename).resolve())
-    payload["zip_local_path"] = str((OUTPUT_DIR / result.zip_filename).resolve())
-    return payload
+    public_base_url = get_config().public_base_url
+    try:
+        result = get_engine().generate(req, base_url=public_base_url)
+    except (ValueError, PermissionError, FileNotFoundError) as exc:
+        raise ValueError(str(exc)) from exc
+    return result.model_dump()
 
 
 @mcp.tool(
     name="validate_prepress",
     description=(
-        "Audit a generated print PDF for CMYK ink mode, TrimBox dimensions, BleedBox margin, "
+        "Audit a generated print PDF in output/ for CMYK ink mode, TrimBox dimensions, BleedBox margin, "
         "100% K crop marks, embedded TrueType fonts, and unified editable vector text objects."
     ),
 )
 def validate_prepress(
     filename: str = Field(
         ...,
-        description="Generated PDF filename (e.g. 'sample_a5_flyer_0331796b.pdf') or local file path.",
+        description="Generated PDF filename inside output/ (e.g. 'sample_a5_flyer_0331796b.pdf').",
     ),
     expected_bleed_mm: float = Field(
         default=3.0,
@@ -293,14 +295,20 @@ def validate_prepress(
         description="Optional expected trim height in mm to verify against TrimBox.",
     ),
 ) -> dict[str, Any]:
-    """Run programmatic prepress QA checks on a generated PDF."""
-    report = _engine.validate_prepress(
-        filename=filename,
-        expected_bleed_mm=expected_bleed_mm,
-        expected_width_mm=expected_width_mm,
-        expected_height_mm=expected_height_mm,
-    )
-    return report.model_dump()
+    """Run programmatic prepress QA checks on a generated PDF inside output/."""
+    try:
+        safe_name = validate_safe_filename(filename)
+        if not safe_name.lower().endswith(".pdf"):
+            raise ValueError("filename must reference a .pdf file in output/.")
+        report = get_engine().validate_prepress(
+            filename=safe_name,
+            expected_bleed_mm=expected_bleed_mm,
+            expected_width_mm=expected_width_mm,
+            expected_height_mm=expected_height_mm,
+        )
+        return report.model_dump()
+    except (ValueError, PermissionError, FileNotFoundError) as exc:
+        raise ValueError(str(exc)) from exc
 
 
 @mcp.tool(
@@ -343,56 +351,78 @@ def generate_multi_size_campaign_tool(
     ),
 ) -> dict[str, Any]:
     """Generate a multi-size campaign ZIP bundle."""
-    public_base_url = os.getenv("PUBLIC_BASE_URL", "").strip().rstrip("/")
-    return _run_multi_size_campaign(
-        base_request=base_request,
-        target_sizes=target_sizes,
-        base_url=public_base_url,
-    )
+    public_base_url = get_config().public_base_url
+    try:
+        return _run_multi_size_campaign(
+            base_request=base_request,
+            target_sizes=target_sizes,
+            base_url=public_base_url,
+        )
+    except (ValueError, PermissionError, FileNotFoundError) as exc:
+        raise ValueError(str(exc)) from exc
 
 
 @mcp.tool(
     name="generate_vdp_batch",
     description=(
-        "Generate Variable Data Printing (VDP) personalized PDFs from inline records or a UTF-8 CSV file, "
+        "Generate Variable Data Printing (VDP) personalized PDFs from inline records or an uploaded UTF-8 CSV file, "
         "replacing {{placeholder}} tokens across Marathi/English text and merging into a press-ready PDF + ZIP."
     ),
 )
 def generate_vdp_batch_tool(
     base_request: dict[str, Any] = Field(..., description="Base DesignRequest dictionary with {{key}} placeholders."),
     records: Optional[list[dict[str, Any]]] = Field(default=None, description="List of record dicts."),
-    csv_path: Optional[str] = Field(default=None, description="Path to UTF-8 CSV file."),
+    csv_path: Optional[str] = Field(default=None, description="Uploaded CSV filename inside output/uploads/."),
     merge_single_pdf: bool = Field(default=True, description="Merge all generated PDFs into one multi-page PDF."),
 ) -> dict[str, Any]:
     """Run Variable Data Printing batch generation."""
-    public_base_url = os.getenv("PUBLIC_BASE_URL", "").strip().rstrip("/")
-    return _run_vdp_batch(
-        base_request=base_request,
-        records=records,
-        csv_path=csv_path,
-        merge_single_pdf=merge_single_pdf,
-        base_url=public_base_url,
-    )
+    public_base_url = get_config().public_base_url
+    tok = _STRICT_REMOTE_IO.set(True)
+    try:
+        if csv_path:
+            resolved_csv = resolve_safe_path(csv_path, [UPLOADS_DIR, OUTPUT_DIR], default_root=UPLOADS_DIR)
+            csv_path = str(resolved_csv)
+        return _run_vdp_batch(
+            base_request=base_request,
+            records=records,
+            csv_path=csv_path,
+            merge_single_pdf=merge_single_pdf,
+            base_url=public_base_url,
+        )
+    except (ValueError, PermissionError, FileNotFoundError) as exc:
+        raise ValueError(str(exc)) from exc
+    finally:
+        _STRICT_REMOTE_IO.reset(tok)
 
 
 @mcp.tool(
     name="export_to_coreldraw",
     description=(
-        "Reconstruct a native 4-layer CorelDRAW (.cdr) file from a generated <id>_blueprint.json via Windows COM, "
-        "with automatic cross-platform dry-run fallback when CorelDRAW/Windows COM is unavailable."
+        "Reconstruct a native 4-layer CorelDRAW (.cdr) file from a generated <id>_blueprint.json in output/ "
+        "via Windows COM, with automatic cross-platform dry-run fallback when CorelDRAW/Windows COM is unavailable."
     ),
 )
 def export_to_coreldraw_tool(
-    blueprint_path: str = Field(..., description="Path or filename to output/<id>_blueprint.json."),
-    output_cdr_path: Optional[str] = Field(default=None, description="Optional destination .cdr file path."),
+    blueprint_path: str = Field(..., description="Generated blueprint filename inside output/ (e.g. '<id>_blueprint.json')."),
+    output_cdr_path: Optional[str] = Field(default=None, description="Optional destination .cdr filename inside output/."),
     dry_run: bool = Field(default=False, description="Run coordinate validation without launching CorelDRAW."),
 ) -> dict[str, Any]:
     """Export a blueprint JSON to native CorelDRAW .cdr (or dry-run log)."""
-    return reconstruct_cdr_from_blueprint(
-        blueprint_path=blueprint_path,
-        output_cdr_path=output_cdr_path,
-        dry_run=dry_run,
-    )
+    try:
+        safe_bp = resolve_safe_path(blueprint_path, [OUTPUT_DIR], default_root=OUTPUT_DIR)
+        safe_cdr = (
+            resolve_safe_path(output_cdr_path, [OUTPUT_DIR], default_root=OUTPUT_DIR, allow_missing=True)
+            if output_cdr_path
+            else None
+        )
+        return reconstruct_cdr_from_blueprint(
+            blueprint_path=safe_bp,
+            output_cdr_path=safe_cdr,
+            dry_run=dry_run,
+            sandbox_output_only=True,
+        )
+    except (ValueError, PermissionError, FileNotFoundError) as exc:
+        raise ValueError(str(exc)) from exc
 
 
 def main() -> None:

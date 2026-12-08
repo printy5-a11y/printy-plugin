@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
+import csv
+import hashlib
+import io
+import logging
 import os
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 from batch_engine import (
@@ -18,9 +23,21 @@ from batch_engine import (
     generate_vdp_batch,
 )
 from bridge.coreldraw_bridge import reconstruct_cdr_from_blueprint
-from engine import BASE_DIR, OUTPUT_DIR, PrintDesignEngine, assess_face_drift_risk
+from config import BASE_DIR, OUTPUT_DIR, UPLOADS_DIR, configure_logging, get_config
+from engine import assess_face_drift_risk, get_engine
 from install_skills import discover_skills
 from mcp_server import mcp
+from security import (
+    GLOBAL_RATE_LIMITER,
+    _STRICT_REMOTE_IO,
+    PayloadTooLargeError,
+    SecurityViolationError,
+    extract_bearer_token,
+    resolve_safe_path,
+    validate_safe_filename,
+    verify_bearer_token,
+    verify_image_bytes,
+)
 from templates import (
     CARD_ARCHETYPES,
     TEMPLATES,
@@ -33,12 +50,15 @@ from templates import (
     TemplateListResponse,
 )
 
-PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "").strip().rstrip("/")
+configure_logging()
+logger = logging.getLogger(__name__)
+
+_startup_cfg = get_config()
 mcp_http_app = mcp.http_app(path="/mcp", stateless_http=True)
 
 servers_config: list[dict[str, str]] | None = None
-if PUBLIC_BASE_URL:
-    servers_config = [{"url": PUBLIC_BASE_URL, "description": "Production deployment server"}]
+if _startup_cfg.public_base_url:
+    servers_config = [{"url": _startup_cfg.public_base_url, "description": "Production deployment server"}]
 
 app = FastAPI(
     title="AI Print-Ready Design Plugin API",
@@ -52,41 +72,161 @@ app = FastAPI(
     lifespan=mcp_http_app.lifespan,
 )
 
+engine = get_engine()
+
+_PUBLIC_PATHS = {
+    "/",
+    "/health",
+    "/templates",
+    "/openapi.json",
+    "/docs",
+    "/redoc",
+    "/docs/oauth2-redirect",
+}
+_RATE_EXEMPT_PATHS = {"/", "/health", "/openapi.json", "/docs", "/redoc", "/docs/oauth2-redirect"}
+
+
+def _apply_security_headers(response: Any) -> Any:
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+    response.headers.setdefault("Cache-Control", "no-store")
+    return response
+
+
+@app.middleware("http")
+async def security_auth_ratelimit_middleware(request: Request, call_next: Any) -> Any:
+    """Enforce Bearer auth, per-client rate limiting, body size caps, strict IO sandboxing & security headers."""
+    cfg = get_config()
+    path = request.url.path
+    method = request.method.upper()
+
+    # Preflight CORS options bypass auth/rate limit
+    if method == "OPTIONS":
+        return _apply_security_headers(await call_next(request))
+
+    # 1. HTTP Request Content-Length guard
+    max_body = cfg.max_upload_bytes if path == "/upload-asset" else cfg.max_json_body_bytes
+    content_length = request.headers.get("content-length")
+    if content_length:
+        try:
+            if int(content_length) > max_body:
+                return _apply_security_headers(
+                    JSONResponse(status_code=413, content={"detail": "Request payload too large."})
+                )
+        except ValueError:
+            return _apply_security_headers(
+                JSONResponse(status_code=400, content={"detail": "Invalid Content-Length header."})
+            )
+
+    # 2. Authentication (Protected REST endpoints and /mcp)
+    is_mcp = path == "/mcp" or path.startswith("/mcp/")
+    is_public = (path in _PUBLIC_PATHS and method in ("GET", "HEAD"))
+    provided_token = extract_bearer_token(request.headers.get("authorization"))
+
+    if is_mcp or not is_public:
+        expected_token = cfg.mcp_auth_token if is_mcp else cfg.api_auth_token
+        if expected_token:
+            if not verify_bearer_token(provided_token, expected_token):
+                realm = "printy-mcp" if is_mcp else "printy-api"
+                return _apply_security_headers(
+                    JSONResponse(
+                        status_code=401,
+                        content={"detail": "Authentication required: provide a valid Bearer token."},
+                        headers={"WWW-Authenticate": f'Bearer realm="{realm}"'},
+                    )
+                )
+        elif cfg.is_production and not cfg.allow_unauthenticated:
+            return _apply_security_headers(
+                JSONResponse(
+                    status_code=503,
+                    content={"detail": "Server authentication token is not configured for production."},
+                )
+            )
+
+    # 3. Sliding-window per-client Rate Limiting on operational routes
+    remaining_rl: int | None = None
+    if path not in _RATE_EXEMPT_PATHS:
+        if provided_token:
+            client_id = "tok:" + hashlib.sha256(provided_token.encode("utf-8")).hexdigest()[:16]
+        else:
+            xff = request.headers.get("x-forwarded-for", "").split(",")[0].strip()
+            host = xff or (request.client.host if request.client else "unknown")
+            client_id = f"ip:{host}"
+        allowed, remaining_rl, retry_after = GLOBAL_RATE_LIMITER.check(client_id, cfg.rate_limit_rpm)
+        if not allowed:
+            return _apply_security_headers(
+                JSONResponse(
+                    status_code=429,
+                    content={"detail": "Rate limit exceeded. Please retry shortly."},
+                    headers={"Retry-After": str(retry_after), "X-RateLimit-Remaining": "0"},
+                )
+            )
+
+    # 4. Stream body-size check for chunked requests without Content-Length
+    if method in ("POST", "PUT", "PATCH") and not content_length:
+        body_bytes = await request.body()
+        if len(body_bytes) > max_body:
+            return _apply_security_headers(
+                JSONResponse(status_code=413, content={"detail": "Request payload too large."})
+            )
+
+    # 5. Enforce strict output/uploads filesystem sandboxing during remote HTTP & MCP execution
+    io_token = _STRICT_REMOTE_IO.set(True)
+    try:
+        response = await call_next(request)
+    finally:
+        _STRICT_REMOTE_IO.reset(io_token)
+
+    _apply_security_headers(response)
+    if remaining_rl is not None:
+        response.headers["X-RateLimit-Remaining"] = str(remaining_rl)
+    return response
+
+
+# Added after HTTP middleware so CORS wraps outermost (handles 401/413/429 responses cleanly)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=_startup_cfg.cors_allowed_origins,
     allow_credentials=False,
-    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
-    allow_headers=["*"],
-    expose_headers=["Mcp-Session-Id"],
+    allow_methods=["GET", "POST", "DELETE", "OPTIONS", "HEAD"],
+    allow_headers=["Authorization", "Content-Type", "Accept", "Mcp-Session-Id"],
+    expose_headers=["Mcp-Session-Id", "X-RateLimit-Remaining"],
 )
-
-engine = PrintDesignEngine()
 
 
 def _cleanup_expired_outputs(max_age_hours: float = 24.0) -> int:
-    """Optional cloud disk hygiene helper removing old generated files from output/."""
-    if max_age_hours <= 0 or not OUTPUT_DIR.is_dir():
+    """Optional cloud disk hygiene helper removing old generated files from output/ and output/uploads/."""
+    if max_age_hours <= 0:
         return 0
     cutoff = time.time() - max_age_hours * 3600.0
     removed = 0
-    for item in OUTPUT_DIR.iterdir():
-        if item.is_file() and item.name != ".gitkeep" and item.stat().st_mtime < cutoff:
-            try:
-                item.unlink()
-                removed += 1
-            except OSError:
-                pass
+    for folder in (OUTPUT_DIR, UPLOADS_DIR):
+        if not folder.is_dir():
+            continue
+        for item in folder.iterdir():
+            if item.is_file() and item.name != ".gitkeep" and item.stat().st_mtime < cutoff:
+                try:
+                    item.unlink()
+                    removed += 1
+                except OSError:
+                    pass
     return removed
+
+
+def _resolve_public_base(request: Request) -> str:
+    return get_config().public_base_url or str(request.base_url).rstrip("/")
 
 
 @app.get("/", tags=["System"], summary="Service overview and Remote MCP endpoint info")
 def service_root(request: Request) -> dict[str, Any]:
     """Return quick-start URLs for REST API, Swagger UI, Remote MCP, and installed skill count."""
-    base = PUBLIC_BASE_URL or str(request.base_url).rstrip("/")
+    base = _resolve_public_base(request)
     return {
         "service": "AI Print-Ready Design Plugin",
         "status": "ok",
+        "environment": get_config().environment,
         "remote_mcp_url": f"{base}/mcp",
         "swagger_docs_url": f"{base}/docs",
         "openapi_url": f"{base}/openapi.json",
@@ -94,6 +234,12 @@ def service_root(request: Request) -> dict[str, Any]:
         "card_archetypes_count": len(CARD_ARCHETYPES),
         "skills_count": len(discover_skills()),
     }
+
+
+@app.head("/", include_in_schema=False)
+def service_root_head(request: Request) -> dict[str, Any]:
+    """Lightweight HEAD probe handler for Render health checks."""
+    return {}
 
 
 SUPPORTED_SIZES: list[dict[str, Any]] = [
@@ -136,8 +282,81 @@ def health_check() -> dict[str, Any]:
     """Check API readiness and loaded font inventory."""
     return {
         "status": "ok",
+        "environment": get_config().environment,
         "fonts_loaded": sorted(engine.font_manager._fonts.keys()),
         "templates_available": len(TEMPLATES),
+    }
+
+
+@app.head("/health", include_in_schema=False)
+def health_check_head() -> dict[str, Any]:
+    """Lightweight HEAD probe handler for /health."""
+    return {}
+
+
+@app.post(
+    "/upload-asset",
+    operation_id="upload_print_asset",
+    summary="Upload an image (PNG/JPEG/WEBP/TIFF) or UTF-8 VDP CSV into sandboxed storage",
+    description=(
+        "Validates uploaded images via Pillow or CSV files via UTF-8/row limits and stores them with "
+        "UUID filenames inside output/uploads/. Returns an asset reference usable in generate-design or VDP calls."
+    ),
+    tags=["Design"],
+)
+async def upload_asset(file: UploadFile = File(...)) -> dict[str, Any]:
+    """Securely ingest user images or VDP CSV datasets without exposing host paths."""
+    cfg = get_config()
+    raw_name = Path(file.filename or "asset").name
+    ext = Path(raw_name).suffix.lower()
+    allowed_exts = {".png", ".jpg", ".jpeg", ".webp", ".tiff", ".tif", ".csv"}
+    if ext not in allowed_exts:
+        raise HTTPException(
+            status_code=400,
+            detail="Unsupported file extension. Upload .png, .jpg, .jpeg, .webp, .tiff, or .csv.",
+        )
+
+    data = await file.read(cfg.max_upload_bytes + 1)
+    if len(data) > cfg.max_upload_bytes:
+        raise HTTPException(status_code=413, detail="Uploaded asset exceeds maximum allowed file size.")
+    if not data:
+        raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+
+    UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
+    safe_stem = uuid.uuid4().hex[:12]
+    if ext == ".csv":
+        try:
+            text = data.decode("utf-8-sig")
+        except UnicodeDecodeError as exc:
+            raise HTTPException(status_code=400, detail="CSV upload must be valid UTF-8.") from exc
+        rows = list(csv.DictReader(io.StringIO(text)))
+        if not rows:
+            raise HTTPException(status_code=400, detail="Uploaded CSV contains 0 data rows.")
+        if len(rows) > cfg.max_vdp_records:
+            raise HTTPException(
+                status_code=400,
+                detail=f"CSV exceeds maximum {cfg.max_vdp_records} rows per batch.",
+            )
+        stored_name = f"vdp_{safe_stem}.csv"
+        kind = "csv"
+    else:
+        try:
+            verify_image_bytes(data)
+        except (ValueError, SecurityViolationError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        stored_name = f"img_{safe_stem}{ext}"
+        kind = "image"
+
+    dest = (UPLOADS_DIR / stored_name).resolve()
+    if dest.parent != UPLOADS_DIR.resolve():
+        raise HTTPException(status_code=400, detail="Invalid upload destination.")
+    dest.write_bytes(data)
+    return {
+        "status": "ok",
+        "kind": kind,
+        "asset_name": stored_name,
+        "asset_ref": f"uploads/{stored_name}",
+        "size_bytes": len(data),
     }
 
 
@@ -176,16 +395,19 @@ def list_templates() -> TemplateListResponse:
 )
 def generate_design(payload: DesignRequest, request: Request) -> DesignGenerationResponse:
     """Generate a print-ready CMYK vector PDF and font ZIP bundle from structured layout inputs."""
-    _cleanup_expired_outputs(float(os.getenv("OUTPUT_RETENTION_HOURS", "24")))
-    base_url = PUBLIC_BASE_URL or str(request.base_url).rstrip("/")
+    _cleanup_expired_outputs(get_config().output_retention_hours)
+    base_url = _resolve_public_base(request)
     try:
         return engine.generate(payload, base_url=base_url)
-    except ValueError as exc:
+    except SecurityViolationError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except PayloadTooLargeError as exc:
+        raise HTTPException(status_code=413, detail=str(exc)) from exc
+    except (ValueError, FileNotFoundError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except FileNotFoundError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Failed to generate print design: {exc}") from exc
+    except Exception:
+        logger.exception("Unhandled error in /generate-design")
+        raise HTTPException(status_code=500, detail="Failed to generate print design.")
 
 
 @app.get(
@@ -196,19 +418,23 @@ def generate_design(payload: DesignRequest, request: Request) -> DesignGeneratio
     tags=["Design"],
 )
 def download_file(filename: str) -> FileResponse:
-    """Serve a generated PDF or ZIP file safely from the output directory."""
-    if "/" in filename or "\\" in filename or ".." in filename:
-        raise HTTPException(status_code=400, detail="Invalid filename.")
+    """Serve a generated PDF, ZIP, blueprint JSON, or preview PNG safely from output/."""
+    try:
+        clean_name = validate_safe_filename(filename)
+    except SecurityViolationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     allowed_ext = {".pdf", ".zip", ".json", ".png"}
-    suffix = Path(filename).suffix.lower()
+    suffix = Path(clean_name).suffix.lower()
     if suffix not in allowed_ext:
         raise HTTPException(status_code=400, detail="Only .pdf, .zip, .json, and .png files can be downloaded.")
 
-    output_root = OUTPUT_DIR.resolve()
-    target = (output_root / filename).resolve()
-    if target.parent != output_root or not target.is_file():
-        raise HTTPException(status_code=404, detail=f"File '{filename}' not found.")
+    try:
+        target = resolve_safe_path(clean_name, [OUTPUT_DIR], default_root=OUTPUT_DIR)
+    except SecurityViolationError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=f"File '{clean_name}' not found.") from exc
 
     media_map = {
         ".pdf": "application/pdf",
@@ -216,11 +442,10 @@ def download_file(filename: str) -> FileResponse:
         ".json": "application/json",
         ".png": "image/png",
     }
-    media_type = media_map[suffix]
     return FileResponse(
         path=target,
-        media_type=media_type,
-        filename=filename,
+        media_type=media_map[suffix],
+        filename=clean_name,
     )
 
 
@@ -236,24 +461,26 @@ def download_file(filename: str) -> FileResponse:
     tags=["Prepress"],
 )
 def validate_prepress_endpoint(payload: PrepressValidationRequest) -> PrepressValidationResponse:
-    """Run prepress quality assurance checks on a generated PDF file."""
-    fname = payload.filename.strip()
-    if "/" in fname or "\\" in fname or ".." in fname or Path(fname).suffix.lower() != ".pdf":
-        raise HTTPException(
-            status_code=400,
-            detail="Provide a valid generated .pdf filename inside output/ (e.g. 'sample_a5_flyer.pdf').",
-        )
+    """Run prepress quality assurance checks on a generated PDF file inside output/."""
     try:
+        fname = validate_safe_filename(payload.filename)
+        if Path(fname).suffix.lower() != ".pdf":
+            raise ValueError("Provide a valid generated .pdf filename inside output/.")
         return engine.validate_prepress(
             filename=fname,
             expected_bleed_mm=payload.expected_bleed_mm,
             expected_width_mm=payload.expected_width_mm,
             expected_height_mm=payload.expected_height_mm,
         )
+    except SecurityViolationError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
     except FileNotFoundError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Prepress audit failed: {exc}") from exc
+        raise HTTPException(status_code=404, detail="Generated PDF file not found in output/.") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception:
+        logger.exception("Unhandled error in /validate-prepress")
+        raise HTTPException(status_code=500, detail="Prepress audit failed.")
 
 
 @app.post(
@@ -284,6 +511,8 @@ class MultiSizeCampaignRequest(BaseModel):
     base_request: DesignRequest = Field(..., description="Base design blueprint to adapt across target sizes.")
     target_sizes: list[str] = Field(
         default_factory=lambda: list(DEFAULT_CAMPAIGN_SIZES),
+        min_length=1,
+        max_length=12,
         description="Target size list (e.g. ['1/8_demy', 'A4', 'visiting_card', '10x4_ft_flex', 'ig_story_9x16']).",
     )
 
@@ -292,16 +521,24 @@ class VDPBatchRequest(BaseModel):
     """Request payload for Variable Data Printing (VDP) batch generation."""
 
     base_request: DesignRequest = Field(..., description="Template design containing {{placeholder}} tokens.")
-    records: list[dict[str, Any]] | None = Field(default=None, description="Inline list of record dictionaries.")
-    csv_path: str | None = Field(default=None, description="Path to UTF-8 CSV file with variable data columns.")
+    records: list[dict[str, Any]] | None = Field(
+        default=None,
+        max_length=100,
+        description="Inline list of record dictionaries (max 100 per batch).",
+    )
+    csv_path: str | None = Field(
+        default=None,
+        max_length=256,
+        description="Uploaded CSV filename inside output/uploads/ (e.g. 'uploads/vdp_xxxx.csv').",
+    )
     merge_single_pdf: bool = Field(default=True, description="Merge all rows into one multi-page press PDF.")
 
 
 class CDRExportRequest(BaseModel):
     """Request payload for converting a generated blueprint JSON into a native CorelDRAW .cdr file."""
 
-    blueprint_path: str = Field(..., description="Blueprint JSON path or filename inside output/.")
-    output_cdr_path: str | None = Field(default=None, description="Optional destination .cdr path.")
+    blueprint_path: str = Field(..., max_length=256, description="Blueprint JSON filename inside output/.")
+    output_cdr_path: str | None = Field(default=None, max_length=256, description="Optional destination .cdr filename inside output/.")
     dry_run: bool = Field(default=False, description="Validate and compute CorelDRAW coordinates without launching COM.")
 
 
@@ -317,17 +554,23 @@ class CDRExportRequest(BaseModel):
 )
 def generate_multi_size_endpoint(payload: MultiSizeCampaignRequest, request: Request) -> dict[str, Any]:
     """Generate resized campaign variants into a consolidated ZIP archive."""
-    base_url = PUBLIC_BASE_URL or str(request.base_url).rstrip("/")
+    _cleanup_expired_outputs(get_config().output_retention_hours)
+    base_url = _resolve_public_base(request)
     try:
         return generate_multi_size_campaign(
             base_request=payload.base_request.model_dump(),
             target_sizes=payload.target_sizes,
             base_url=base_url,
         )
-    except ValueError as exc:
+    except SecurityViolationError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except PayloadTooLargeError as exc:
+        raise HTTPException(status_code=413, detail=str(exc)) from exc
+    except (ValueError, FileNotFoundError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Multi-size campaign failed: {exc}") from exc
+    except Exception:
+        logger.exception("Unhandled error in /generate-multi-size")
+        raise HTTPException(status_code=500, detail="Multi-size campaign failed.")
 
 
 @app.post(
@@ -335,14 +578,15 @@ def generate_multi_size_endpoint(payload: MultiSizeCampaignRequest, request: Req
     operation_id="generate_vdp_batch",
     summary="Generate Variable Data Printing (VDP) batch PDFs from records or CSV",
     description=(
-        "Replaces {{key}} placeholders across Marathi/English fields from inline JSON records or UTF-8 CSV, "
+        "Replaces {{key}} placeholders across Marathi/English fields from inline JSON records or uploaded UTF-8 CSV, "
         "runs Vision QA on row 1, merges all rows into a single multi-page press PDF, and exports a ZIP bundle."
     ),
     tags=["Batch & Campaigns"],
 )
 def generate_vdp_batch_endpoint(payload: VDPBatchRequest, request: Request) -> dict[str, Any]:
     """Run Variable Data Printing batch generation."""
-    base_url = PUBLIC_BASE_URL or str(request.base_url).rstrip("/")
+    _cleanup_expired_outputs(get_config().output_retention_hours)
+    base_url = _resolve_public_base(request)
     try:
         return generate_vdp_batch(
             base_request=payload.base_request.model_dump(),
@@ -351,10 +595,15 @@ def generate_vdp_batch_endpoint(payload: VDPBatchRequest, request: Request) -> d
             merge_single_pdf=payload.merge_single_pdf,
             base_url=base_url,
         )
+    except SecurityViolationError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except PayloadTooLargeError as exc:
+        raise HTTPException(status_code=413, detail=str(exc)) from exc
     except (ValueError, FileNotFoundError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"VDP batch failed: {exc}") from exc
+    except Exception:
+        logger.exception("Unhandled error in /generate-vdp-batch")
+        raise HTTPException(status_code=500, detail="VDP batch generation failed.")
 
 
 @app.post(
@@ -362,34 +611,37 @@ def generate_vdp_batch_endpoint(payload: VDPBatchRequest, request: Request) -> d
     operation_id="export_to_coreldraw",
     summary="Reconstruct a native CorelDRAW (.cdr) file from a blueprint JSON",
     description=(
-        "Converts a generated <design_id>_blueprint.json into a native 4-layer CorelDRAW (.cdr) document via "
-        "Windows COM automation, automatically falling back to --dry-run on non-Windows/headless servers."
+        "Converts a generated <design_id>_blueprint.json inside output/ into a native 4-layer CorelDRAW (.cdr) "
+        "document via Windows COM automation, automatically falling back to --dry-run on non-Windows/headless servers."
     ),
     tags=["CorelDRAW Bridge"],
 )
 def export_cdr_bridge_endpoint(payload: CDRExportRequest) -> dict[str, Any]:
-    """Run the CorelDRAW COM bridge or dry-run validation."""
-    raw_bp = Path(payload.blueprint_path)
-    if not raw_bp.is_absolute() and "/" not in payload.blueprint_path and "\\" not in payload.blueprint_path:
-        bp_target = (OUTPUT_DIR / raw_bp).resolve()
-    else:
-        bp_target = (BASE_DIR / raw_bp if not raw_bp.is_absolute() else raw_bp).resolve()
-
-    if not str(bp_target).startswith(str(BASE_DIR.resolve())):
-        raise HTTPException(status_code=400, detail="blueprint_path must reside inside the workspace.")
-
+    """Run the CorelDRAW COM bridge or dry-run validation safely inside output/."""
     try:
+        bp_target = resolve_safe_path(payload.blueprint_path, [OUTPUT_DIR], default_root=OUTPUT_DIR)
+        if bp_target.suffix.lower() != ".json":
+            raise ValueError("blueprint_path must reference a .json blueprint inside output/.")
+        cdr_target = (
+            resolve_safe_path(payload.output_cdr_path, [OUTPUT_DIR], default_root=OUTPUT_DIR, allow_missing=True)
+            if payload.output_cdr_path
+            else None
+        )
         return reconstruct_cdr_from_blueprint(
             blueprint_path=bp_target,
-            output_cdr_path=payload.output_cdr_path,
+            output_cdr_path=cdr_target,
             dry_run=payload.dry_run,
+            sandbox_output_only=True,
         )
+    except SecurityViolationError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
     except FileNotFoundError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
+        raise HTTPException(status_code=404, detail="Requested blueprint file not found in output/.") from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"CorelDRAW bridge failed: {exc}") from exc
+    except Exception:
+        logger.exception("Unhandled error in /export-cdr-bridge")
+        raise HTTPException(status_code=500, detail="CorelDRAW bridge export failed.")
 
 
 app.mount("/", mcp_http_app)
@@ -401,15 +653,8 @@ def run_server() -> None:
 
     host = os.getenv("HOST", "0.0.0.0")
     port = int(os.getenv("PORT", "8000"))
-    uvicorn.run("main:app", host=host, port=port)
+    uvicorn.run("main:app", host=host, port=port, reload=False)
 
 
 if __name__ == "__main__":
     run_server()
-
-
-if __name__ == "__main__":
-    import uvicorn
-
-    port = int(os.getenv("PORT", "8000"))
-    uvicorn.run("main:app", host="0.0.0.0", port=port, reload=False)

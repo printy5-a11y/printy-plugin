@@ -13,6 +13,8 @@ import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter, ImageOps
 
+from security import get_allowed_input_roots, resolve_safe_path
+
 logger = logging.getLogger(__name__)
 
 
@@ -37,9 +39,7 @@ def detect_faces_and_safe_zones(
     bottom_pad_ratio: float = 0.10,
 ) -> dict[str, Any]:
     """Detect face(s) with OpenCV Haar cascades and solve for the largest collision-free text zone."""
-    src = Path(image_path).resolve()
-    if not src.is_file():
-        raise FileNotFoundError(f"Subject image not found for face detection: {src}")
+    src = resolve_safe_path(image_path, get_allowed_input_roots())
 
     with Image.open(src) as opened:
         pil_img = ImageOps.exif_transpose(opened)

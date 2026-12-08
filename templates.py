@@ -693,17 +693,17 @@ class DesignRequest(BaseModel):
         default=None,
         description="Render 2-page Front+Back PDF when True (auto-inferred from card_archetype if None).",
     )
-    proprietor_1: Optional[str] = Field(default=None, description="Top-left proprietor header (e.g. 'प्रो. प्रा. आकाश दोरगे | मो. 9146402966').")
-    proprietor_2: Optional[str] = Field(default=None, description="Optional top-right second proprietor header.")
-    person_name: Optional[str] = Field(default=None, description="Cardholder full name.")
-    designation: Optional[str] = Field(default=None, description="Cardholder role/title.")
-    email: Optional[str] = Field(default=None, description="Business email address.")
-    website: Optional[str] = Field(default=None, description="Website URL.")
-    business_hours: Optional[str] = Field(default=None, description="Shop or clinic operating hours.")
-    services_list: Optional[list[str]] = Field(default=None, description="List of service bullet points (used on bilingual_back_grid).")
-    product_thumbnails: Optional[list[str]] = Field(default=None, description="Up to 3 local image paths/URLs for rounded white-framed thumbnails.")
-    showcase_photo_path: Optional[str] = Field(default=None, description="Optional side/panel showcase photo for modern_architectural_split or trade cards.")
-    qr_data: Optional[str] = Field(default=None, description="URL/WhatsApp/vCard string rendered as a native 100% K Vector QR Code.")
+    proprietor_1: Optional[str] = Field(default=None, max_length=140, description="Top-left proprietor header (e.g. 'प्रो. प्रा. आकाश दोरगे | मो. 9146402966').")
+    proprietor_2: Optional[str] = Field(default=None, max_length=140, description="Optional top-right second proprietor header.")
+    person_name: Optional[str] = Field(default=None, max_length=120, description="Cardholder full name.")
+    designation: Optional[str] = Field(default=None, max_length=140, description="Cardholder role/title.")
+    email: Optional[str] = Field(default=None, max_length=160, description="Business email address.")
+    website: Optional[str] = Field(default=None, max_length=200, description="Website URL.")
+    business_hours: Optional[str] = Field(default=None, max_length=180, description="Shop or clinic operating hours.")
+    services_list: Optional[list[str]] = Field(default=None, max_length=25, description="List of service bullet points (used on bilingual_back_grid).")
+    product_thumbnails: Optional[list[str]] = Field(default=None, max_length=3, description="Up to 3 uploaded asset names or public HTTP(S) URLs for rounded white-framed thumbnails.")
+    showcase_photo_path: Optional[str] = Field(default=None, max_length=512, description="Optional uploaded asset name or public HTTP(S) URL for architectural split or trade cards.")
+    qr_data: Optional[str] = Field(default=None, max_length=1024, description="URL/WhatsApp/vCard string rendered as a native 100% K Vector QR Code.")
     finish_type: Literal["none", "matte_lamination", "velvet_touch", "spot_uv", "gold_foil", "rounded_corners_5mm"] = Field(
         default="none",
         description="Specialty press finish; 'spot_uv' and 'gold_foil' emit a dedicated 'Layer - Spot Finish' in blueprint JSON.",

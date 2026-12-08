@@ -8,6 +8,7 @@ build/
 *.egg-info/
 .env
 .env.*
+!.env.example
 
 # Locally installed AI tool skill folders
 .claude/
