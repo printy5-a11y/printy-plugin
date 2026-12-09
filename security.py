@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import heapq
 import ipaddress
 import io
 import os
@@ -16,9 +17,10 @@ import zipfile
 from collections import deque
 from contextvars import ContextVar
 from pathlib import Path
-from typing import Sequence
+from typing import Any, Sequence
 from urllib.parse import urljoin, urlsplit
 
+import httpcore
 import httpx
 from PIL import Image
 
@@ -41,6 +43,7 @@ _BLOCKED_HOSTNAMES = {
     "instance-data",
 }
 
+_NAT64_PREFIX = ipaddress.ip_network("64:ff9b::/96")
 _ALLOWED_IMAGE_FORMATS = {"PNG", "JPEG", "WEBP", "TIFF", "GIF", "BMP", "MPO"}
 
 
@@ -91,11 +94,7 @@ class SlidingWindowRateLimiter:
         cutoff = now - self._window_s
         with self._lock:
             if len(self._hits) > self._max_keys:
-                stale_keys = [k for k, dq in self._hits.items() if not dq or dq[-1] < cutoff]
-                for k in stale_keys:
-                    del self._hits[k]
-                while len(self._hits) > self._max_keys:
-                    self._hits.pop(next(iter(self._hits)))
+                self._evict_locked(cutoff)
 
             dq = self._hits.setdefault(client_key, deque())
             while dq and dq[0] < cutoff:
@@ -109,6 +108,30 @@ class SlidingWindowRateLimiter:
             remaining = max(0, limit_per_window - len(dq))
             return True, remaining, 0
 
+    def peek(self, client_key: str, limit_per_window: int) -> tuple[bool, int]:
+        """Return (allowed, retry_after_s) for client_key WITHOUT recording a hit."""
+        now = time.monotonic()
+        cutoff = now - self._window_s
+        with self._lock:
+            dq = self._hits.get(client_key)
+            if not dq:
+                return True, 0
+            while dq and dq[0] < cutoff:
+                dq.popleft()
+            if len(dq) >= limit_per_window:
+                return False, max(1, int(self._window_s - (now - dq[0])) + 1)
+            return True, 0
+
+    def _evict_locked(self, cutoff: float) -> None:
+        """Drop stale buckets, then the lightest active ones, so a key flood cannot reset throttled clients."""
+        stale_keys = [k for k, dq in self._hits.items() if not dq or dq[-1] < cutoff]
+        for k in stale_keys:
+            del self._hits[k]
+        overflow = len(self._hits) - self._max_keys
+        if overflow > 0:
+            for k in heapq.nsmallest(overflow, self._hits, key=lambda key: len(self._hits[key])):
+                del self._hits[k]
+
     def reset(self) -> None:
         """Clear all recorded rate-limit buckets (useful in isolated tests)."""
         with self._lock:
@@ -116,6 +139,27 @@ class SlidingWindowRateLimiter:
 
 
 GLOBAL_RATE_LIMITER = SlidingWindowRateLimiter(window_seconds=60)
+AUTH_FAILURE_LIMITER = SlidingWindowRateLimiter(window_seconds=60)
+
+
+def resolve_client_ip(peer_host: str | None, forwarded_for: str | None, trusted_proxy_hops: int) -> str:
+    """Resolve the real client IP without trusting client-supplied X-Forwarded-For entries.
+
+    Each trusted proxy appends the address it received the request from, so the entry written by the
+    outermost trusted proxy is the `trusted_proxy_hops`-th value counted from the RIGHT. Anything to its
+    left is attacker-controlled. With 0 hops (or a missing/short header) the socket peer is used.
+    """
+    peer = (peer_host or "").strip() or "unknown"
+    if trusted_proxy_hops <= 0 or not forwarded_for:
+        return peer
+    entries = [part.strip() for part in forwarded_for.split(",") if part.strip()]
+    if len(entries) < trusted_proxy_hops:
+        return peer
+    candidate = entries[-trusted_proxy_hops]
+    try:
+        return str(ipaddress.ip_address(candidate))
+    except ValueError:
+        return peer
 
 
 # ---------------------------------------------------------------------------
@@ -266,12 +310,22 @@ def safe_extract_zip(
 # SSRF & Remote Image Fetch Hardening
 # ---------------------------------------------------------------------------
 def _is_disallowed_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    """Return True if IP is private, loopback, link-local, metadata, multicast, reserved, or unspecified."""
-    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
-        if _is_disallowed_ip(ip_obj.ipv4_mapped):
+    """Return True unless IP is a globally routable public unicast address.
+
+    `not is_global` additionally blocks shared/CGNAT space (100.64.0.0/10, e.g. Alibaba Cloud metadata
+    100.100.100.200), benchmarking (198.18.0.0/15), documentation/TEST-NET ranges and IPv6 special ranges.
+    """
+    if isinstance(ip_obj, ipaddress.IPv6Address):
+        if ip_obj.ipv4_mapped is not None:
+            return _is_disallowed_ip(ip_obj.ipv4_mapped)
+        # 6to4 (2002::/16) and NAT64 (64:ff9b::/96) embed an IPv4 target: judge the embedded address too
+        if ip_obj.sixtofour is not None and _is_disallowed_ip(ip_obj.sixtofour):
+            return True
+        if ip_obj in _NAT64_PREFIX and _is_disallowed_ip(ipaddress.IPv4Address(int(ip_obj) & 0xFFFFFFFF)):
             return True
     return bool(
-        ip_obj.is_private
+        not ip_obj.is_global
+        or ip_obj.is_private
         or ip_obj.is_loopback
         or ip_obj.is_link_local
         or ip_obj.is_multicast
@@ -349,6 +403,45 @@ def verify_image_bytes(data: bytes) -> str:
     return fmt
 
 
+class _PinnedSyncBackend(httpcore.SyncBackend):
+    """Socket backend pinning outbound TCP connections directly to pre-validated public IPs."""
+
+    def __init__(self, pinned_host_ip: dict[str, str]) -> None:
+        super().__init__()
+        self._pinned_host_ip = pinned_host_ip
+
+    def connect_tcp(
+        self,
+        host: str,
+        port: int,
+        timeout: float | None = None,
+        local_address: str | None = None,
+        socket_options: Any = None,
+    ) -> httpcore.NetworkStream:
+        norm_host = host.strip().lower().rstrip(".")
+        pinned_ip = self._pinned_host_ip.get(norm_host)
+        if not pinned_ip:
+            raise SecurityViolationError(f"Rejected unpinned outbound TCP connection for host '{norm_host}'.")
+        if _is_disallowed_ip(ipaddress.ip_address(pinned_ip)):
+            raise SecurityViolationError(f"Blocked outbound TCP connection to disallowed IP '{pinned_ip}'.")
+        # Connect directly to the validated numeric IP (preventing OS DNS rebinding),
+        # while httpcore keeps the original hostname for HTTP Host, TLS SNI & cert verification.
+        return super().connect_tcp(
+            pinned_ip,
+            port,
+            timeout=timeout,
+            local_address=local_address,
+            socket_options=socket_options,
+        )
+
+
+def _create_pinned_transport(pinned_host_ip: dict[str, str]) -> httpx.HTTPTransport:
+    """Create an httpx HTTPTransport bound to a pinned public IP backend."""
+    transport = httpx.HTTPTransport(trust_env=False)
+    transport._pool._network_backend = _PinnedSyncBackend(pinned_host_ip)  # type: ignore[attr-defined]
+    return transport
+
+
 def safe_fetch_image_bytes(
     url: str,
     *,
@@ -356,23 +449,24 @@ def safe_fetch_image_bytes(
     timeout_s: float | None = None,
     max_redirects: int = 3,
 ) -> bytes:
-    """Download a remote image safely with SSRF checks, redirect validation, size cap, and Pillow decode."""
+    """Download a remote image safely using DNS-rebinding-resistant IP pinning and redirect validation."""
     cfg = get_config()
     byte_cap = max_bytes if max_bytes is not None else cfg.max_remote_image_bytes
     req_timeout = timeout_s if timeout_s is not None else cfg.remote_fetch_timeout_s
 
-    current_url, expected_ips = validate_public_http_url(url)
-
+    current_url, resolved_ips = validate_public_http_url(url)
     timeout_cfg = httpx.Timeout(req_timeout, connect=min(5.0, req_timeout))
-    with httpx.Client(follow_redirects=False, timeout=timeout_cfg) as client:
-        for hop in range(max_redirects + 1):
-            # Re-verify DNS right before issuing request (DNS rebinding protection window)
-            current_url, latest_ips = validate_public_http_url(current_url)
-            if hop == 0 and expected_ips and not set(latest_ips).intersection(expected_ips):
-                # Sudden complete IP flip between initial check and connect suggests DNS rebinding
-                if any(_is_disallowed_ip(ipaddress.ip_address(ip)) for ip in latest_ips):
-                    raise SecurityViolationError("DNS rebinding detected against disallowed IP.")
 
+    for hop in range(max_redirects + 1):
+        parsed = urlsplit(current_url)
+        norm_host = (parsed.hostname or "").strip().lower().rstrip(".")
+        pinned_ip = resolved_ips[0]
+        if _is_disallowed_ip(ipaddress.ip_address(pinned_ip)):
+            raise SecurityViolationError(f"Blocked disallowed IP address '{pinned_ip}'.")
+
+        # Create a fresh IP-pinned client per hop so redirects never reuse stale sockets
+        transport = _create_pinned_transport({norm_host: pinned_ip})
+        with httpx.Client(follow_redirects=False, timeout=timeout_cfg, transport=transport) as client:
             with client.stream(
                 "GET",
                 current_url,
@@ -385,7 +479,7 @@ def safe_fetch_image_bytes(
                     if hop >= max_redirects:
                         raise SecurityViolationError("Exceeded maximum HTTP redirect limit.")
                     next_url = urljoin(current_url, location)
-                    current_url, expected_ips = validate_public_http_url(next_url)
+                    current_url, resolved_ips = validate_public_http_url(next_url)
                     continue
 
                 resp.raise_for_status()

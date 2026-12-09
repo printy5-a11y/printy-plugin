@@ -65,3 +65,60 @@
   - Re-run all existing test suites (`test_generate.py`, `scripts/test_business_card.py`, `scripts/test_face_poster.py`, `scripts/test_next_level.py`).
 - **Phase 9 & Phase 10 (Deployment Readiness Docs & Final Report):**
   - Review/update `render.yaml`, `Dockerfile`, `.env.example`, `README.md`, and create `DEPLOYMENT.md`, `CHATGPT_MCP_SETUP.md`, `SECURITY.md`, and `CHANGELOG.md` without deploying automatically.
+
+---
+
+## 4. Remediation Status — Fixed Findings (`v1.1.0`)
+
+| ID | Status | Implementation Summary | Verified Files |
+| :--- | :--- | :--- | :--- |
+| **F-01** | **FIXED** | Replaced raw `httpx` image downloads with `safe_fetch_image_bytes()`: validates `http/https` schemes, blocks private/loopback/link-local/reserved/IPv4-mapped/metadata IPs (`169.254.169.254`, `127.0.0.1`, `10/8`, `172.16/12`, `192.168/16`, `::1`, `metadata.google.internal`), uses custom `_PinnedSyncBackend` (`httpcore.SyncBackend`) pinning `socket.create_connection` strictly to the pre-validated public IP (preventing DNS rebinding while preserving original `Host`, TLS `server_hostname` SNI, and certificate verification), validates every `3xx` redirect hop independently with a fresh pinned transport (`<= 3` hops), enforces streaming `MAX_REMOTE_IMAGE_BYTES` (`20 MB`), checks `Content-Type` (blocks `image/svg+xml`, HTML, text), and verifies image bytes with Pillow. | [security.py](file:///d:/Plugin/security.py), [engine.py](file:///d:/Plugin/engine.py) |
+| **F-02 / F-05 / F-08** | **FIXED** | Added strict path sandboxing (`resolve_safe_path`, `validate_safe_filename`, symlink blocking, `Path.is_relative_to`, `_STRICT_REMOTE_IO` context isolation on HTTP & MCP) restricting downloads, VDP CSVs, prepress checks, and CorelDRAW blueprint operations to `output/` and `output/uploads/`. Added `POST /upload-asset` (UUID filenames, Pillow/UTF-8 validation) and `safe_extract_zip()` (ZipSlip & zip-bomb protection). Scrubbed local filesystem paths from MCP outputs and `*_blueprint.json`. | [security.py](file:///d:/Plugin/security.py), [main.py](file:///d:/Plugin/main.py), [engine.py](file:///d:/Plugin/engine.py), [batch_engine.py](file:///d:/Plugin/batch_engine.py), [face_detector.py](file:///d:/Plugin/face_detector.py), [mcp_server.py](file:///d:/Plugin/mcp_server.py), [bridge/coreldraw_bridge.py](file:///d:/Plugin/bridge/coreldraw_bridge.py) |
+| **F-03** | **FIXED (Fail-Closed Production)** | Enforced constant-time Bearer token auth (`secrets.compare_digest`) across all operational REST routes and `/mcp`. In `ENVIRONMENT=production`, `ALLOW_UNAUTHENTICATED=true` is explicitly rejected (`validate_runtime_security()` raises `RuntimeError` at `run_server()` startup and HTTP requests fail closed with `503`), and both `API_AUTH_TOKEN` and `MCP_AUTH_TOKEN` are required independently without silent fallback. `/`, `/health`, `/templates`, `/openapi.json`, `/docs`, `/redoc` remain publicly readable. | [config.py](file:///d:/Plugin/config.py), [main.py](file:///d:/Plugin/main.py), [security.py](file:///d:/Plugin/security.py), [.env.example](file:///d:/Plugin/.env.example) |
+| **F-04** | **FIXED (Streaming Limit)** | Added pure ASGI `StreamingBodyLimitMiddleware` enforcing `Content-Length` AND chunk-by-chunk streaming size limits (`MAX_JSON_BODY_BYTES=2MB`, `MAX_UPLOAD_BYTES=15MB`) without buffering `await request.body()` into RAM; returns HTTP `413` immediately for both REST and `/mcp` chunked streams. Added per-client `SlidingWindowRateLimiter` (`429` + `Retry-After`) and batch size bounds (`target_sizes <= 12`, `records <= 100`). | [main.py](file:///d:/Plugin/main.py), [security.py](file:///d:/Plugin/security.py), [templates.py](file:///d:/Plugin/templates.py), [batch_engine.py](file:///d:/Plugin/batch_engine.py) |
+| **F-06 / F-07 / F-09 / F-10** | **FIXED** | Added `SecretRedactingFilter` + `JsonLogFormatter`, sanitized `500` responses, dynamic `CORS_ALLOWED_ORIGINS`, HTTP security headers, shared `get_engine()` singleton, CorelDRAW bridge `vector_qr`/`spot_finish` validation, `HEAD` routes for `/` & `/health`, `.env.example`, `DEPLOYMENT.md`, `CHATGPT_MCP_SETUP.md`, `SECURITY.md`, `CHANGELOG.md`, and `render.yaml`/`Dockerfile` updates. | [config.py](file:///d:/Plugin/config.py), [main.py](file:///d:/Plugin/main.py), [engine.py](file:///d:/Plugin/engine.py), [bridge/coreldraw_bridge.py](file:///d:/Plugin/bridge/coreldraw_bridge.py), [Dockerfile](file:///d:/Plugin/Dockerfile), [render.yaml](file:///d:/Plugin/render.yaml) |
+
+---
+
+## 5. Remaining Risks & Operational Limitations
+
+1. **Authenticated File Downloads for Interactive Browser Users:** When `ENVIRONMENT=production` and `API_AUTH_TOKEN` is set, `GET /download/{filename}` requires `Authorization: Bearer <API_AUTH_TOKEN>`. Automated REST/API clients handle this seamlessly, whereas an interactive browser click on a raw `pdf_download_url` inside Custom GPT chat will return `401` unless a future short-lived HMAC-signed download token endpoint is added.
+2. **In-Memory Rate Limiter Scope:** `SlidingWindowRateLimiter` is stored in process memory (`WEB_CONCURRENCY=1`, matching Render Free). Scaling horizontally to multiple workers/instances later will require a shared Redis/Upstash backend.
+3. **Ephemeral Container Storage on Render Free:** Generated `.pdf`, `.zip`, `.png`, `_blueprint.json`, and uploaded assets in `output/` are cleared when a Render Free container sleeps/redeploys and purged after `OUTPUT_RETENTION_HOURS` (`24` hours). Mount a persistent disk at `/app/output` or connect external object storage if long-term retention is needed.
+4. **Windows-Only Live CorelDRAW COM Automation:** On Linux/Docker containers (such as Render), `export_to_coreldraw` runs the coordinate-validated `--dry-run` bridge fallback; live `.cdr` file saving requires a Windows host with CorelDRAW installed.
+5. **Startup Font Fetch (`FontManager.ensure_fonts`):** All 17 `.ttf` fonts are bundled inside `fonts/` and baked into the Docker image, so external font downloads only trigger if `.ttf` files are deleted.
+
+---
+
+## 6. Tests Executed & Actual Results
+
+All checks ran locally after final Python code edits (`Duration: 1m44s`, **exit code `0`** across all 5 suites):
+
+- [scripts/test_security_and_mcp.py](file:///d:/Plugin/scripts/test_security_and_mcp.py) — **PASS**
+  - Production auth fail-closed: verified `validate_runtime_security()` raises `RuntimeError` and protected REST + `/mcp` return `503` when `ALLOW_UNAUTHENTICATED=true`, `API_AUTH_TOKEN=""`, or `MCP_AUTH_TOKEN=""`; verified `/health` and `/` stay `200`; verified `401` + `WWW-Authenticate: Bearer` on invalid/missing/swapped REST vs MCP tokens and `200` with valid tokens + security headers.
+  - Streaming body caps & rate limits: verified HTTP `413` on oversized `Content-Length`, **chunked POST streams without `Content-Length`** exceeding limit on BOTH `/generate-design` and `/mcp`, `200` on small chunked POST, `422` on invalid Pydantic schema, and `429` + `Retry-After` on rate-limit breach.
+  - Filesystem sandboxing & ZipSlip: verified traversal, arbitrary host CSV/image paths, and `../` archive entries are blocked, `/upload-asset` + VDP CSV works end-to-end, and `*_blueprint.json` / MCP responses contain no host filesystem paths.
+  - SSRF & DNS-rebinding IP pinning: verified private/loopback/IPv6/metadata/credentialed/non-HTTP URLs are rejected, mocked DNS flip from `93.184.216.34` -> `127.0.0.1` still connects via `_PinnedSyncBackend` strictly to `93.184.216.34` while preserving `Host` and TLS `start_tls` `server_hostname` (`cdn1.example.com`), and `302` redirect re-validates & pins `cdn2.example.com` (`93.184.216.35`) independently while blocking `302 -> 169.254.169.254`.
+  - MCP lifecycle & standard print sizes: verified `/mcp` `initialize`, `notifications/initialized`, `tools/list` (all 7 tools), `tools/call`, and full prepress pass across `A4`, `A5`, `Visiting Card (92x54mm)`, `Lagna Patrika 5x7`, `Lagna Patrika 6x8`, `11x14` T-Shirt, and `8x4ft` Flex Banner.
+- [test_generate.py](file:///d:/Plugin/test_generate.py) — **PASS** (flyers, Marathi poster, visiting card, wedding patrika, T-shirt, regional sizes, flex banner, FastAPI, FastMCP, 7/7 skills installer).
+- [scripts/test_business_card.py](file:///d:/Plugin/scripts/test_business_card.py) — **PASS** (all 8 business card archetypes, rounded CMYK thumbnails, 2-page double-sided, Vector QR, `gold_foil` spot finish, Vision QA + Prepress QA).
+- [scripts/test_face_poster.py](file:///d:/Plugin/scripts/test_face_poster.py) — **PASS** (`assess_face_drift_risk`, 5-layer portrait compositing, skill references).
+- [scripts/test_next_level.py](file:///d:/Plugin/scripts/test_next_level.py) — **PASS** (Vision QA loop, OpenCV face solver, CorelDRAW `--dry-run`, Multi-Size Campaign ZIP, 3-Page Marathi VDP batch).
+
+---
+
+## 7. Deployment Requirements
+
+Before deploying updated code to Render (`printy-plugin.onrender.com`):
+1. Commit and push changes to `printy5-a11y/printy-plugin` (`git add . && git commit && git push`).
+2. Set in Render **Environment**:
+   - `ENVIRONMENT=production`
+   - `PUBLIC_BASE_URL=https://printy-plugin.onrender.com`
+   - `API_AUTH_TOKEN=<32+ char random secret>`
+   - `MCP_AUTH_TOKEN=<32+ char random secret>`
+   - `CORS_ALLOWED_ORIGINS=https://chatgpt.com,https://printy-plugin.onrender.com`
+   - `RATE_LIMIT_RPM=60`
+   - `OUTPUT_RETENTION_HOURS=24`
+   - `ALLOW_UNAUTHENTICATED=false` (never `true` in production)
+3. Redeploy with Render health check set to `/health` and verify authenticated `GET /health` (`200`), unauthenticated `/mcp` (`401`), and authenticated `/mcp` handshake.
+

@@ -23,16 +23,25 @@ from batch_engine import (
     generate_vdp_batch,
 )
 from bridge.coreldraw_bridge import reconstruct_cdr_from_blueprint
-from config import BASE_DIR, OUTPUT_DIR, UPLOADS_DIR, configure_logging, get_config
+from config import (
+    BASE_DIR,
+    OUTPUT_DIR,
+    UPLOADS_DIR,
+    configure_logging,
+    get_config,
+    validate_runtime_security,
+)
 from engine import assess_face_drift_risk, get_engine
 from install_skills import discover_skills
 from mcp_server import mcp
 from security import (
+    AUTH_FAILURE_LIMITER,
     GLOBAL_RATE_LIMITER,
     _STRICT_REMOTE_IO,
     PayloadTooLargeError,
     SecurityViolationError,
     extract_bearer_token,
+    resolve_client_ip,
     resolve_safe_path,
     validate_safe_filename,
     verify_bearer_token,
@@ -95,9 +104,96 @@ def _apply_security_headers(response: Any) -> Any:
     return response
 
 
+class _StreamPayloadTooLargeError(PayloadTooLargeError):
+    """Internal signal raised immediately when a streaming HTTP request exceeds max_body."""
+
+
+class StreamingBodyLimitMiddleware:
+    """Pure ASGI middleware enforcing streaming request size limits across REST and MCP without RAM buffering."""
+
+    def __init__(self, app_asgi: Any) -> None:
+        self.app = app_asgi
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        method = str(scope.get("method", "GET")).upper()
+        if method not in ("POST", "PUT", "PATCH"):
+            await self.app(scope, receive, send)
+            return
+
+        cfg = get_config()
+        path = str(scope.get("path", ""))
+        max_body = cfg.max_upload_bytes if path == "/upload-asset" else cfg.max_json_body_bytes
+
+        # 1. Fast reject when Content-Length exceeds limit
+        for hdr_name, hdr_val in scope.get("headers", []):
+            if hdr_name.lower() == b"content-length":
+                try:
+                    if int(hdr_val.decode("ascii")) > max_body:
+                        await self._send_413(send)
+                        return
+                except ValueError:
+                    await self._send_json(send, 400, {"detail": "Invalid Content-Length header."})
+                    return
+
+        # 2. Enforce chunk-by-chunk byte cap while streaming (handles Transfer-Encoding: chunked)
+        bytes_seen = 0
+        limit_exceeded = False
+        response_started = False
+
+        async def _limited_receive() -> dict[str, Any]:
+            nonlocal bytes_seen, limit_exceeded
+            message = await receive()
+            if message.get("type") == "http.request":
+                body_chunk = message.get("body", b"")
+                bytes_seen += len(body_chunk)
+                if bytes_seen > max_body:
+                    limit_exceeded = True
+                    raise _StreamPayloadTooLargeError("Request payload too large.")
+            return message
+
+        async def _tracking_send(message: dict[str, Any]) -> None:
+            nonlocal response_started
+            if limit_exceeded:
+                # Suppress any downstream 500 error generated when stream aborts early
+                return
+            if message.get("type") == "http.response.start":
+                response_started = True
+            await send(message)
+
+        try:
+            await self.app(scope, _limited_receive, _tracking_send)
+        except Exception:
+            if not limit_exceeded:
+                raise
+            if not response_started:
+                await self._send_413(send)
+            return
+
+        if limit_exceeded and not response_started:
+            await self._send_413(send)
+
+    @staticmethod
+    async def _send_413(send: Any) -> None:
+        await StreamingBodyLimitMiddleware._send_json(send, 413, {"detail": "Request payload too large."})
+
+    @staticmethod
+    async def _send_json(send: Any, status_code: int, payload: dict[str, Any]) -> None:
+        resp = JSONResponse(status_code=status_code, content=payload)
+        _apply_security_headers(resp)
+        await resp(
+            {"type": "http"},
+            lambda: None,
+            send,
+        )
+
+
 @app.middleware("http")
 async def security_auth_ratelimit_middleware(request: Request, call_next: Any) -> Any:
-    """Enforce Bearer auth, per-client rate limiting, body size caps, strict IO sandboxing & security headers."""
+    """Enforce Bearer auth, per-client rate limiting, strict IO sandboxing & security headers."""
     cfg = get_config()
     path = request.url.path
     method = request.method.upper()
@@ -106,29 +202,42 @@ async def security_auth_ratelimit_middleware(request: Request, call_next: Any) -
     if method == "OPTIONS":
         return _apply_security_headers(await call_next(request))
 
-    # 1. HTTP Request Content-Length guard
-    max_body = cfg.max_upload_bytes if path == "/upload-asset" else cfg.max_json_body_bytes
-    content_length = request.headers.get("content-length")
-    if content_length:
-        try:
-            if int(content_length) > max_body:
-                return _apply_security_headers(
-                    JSONResponse(status_code=413, content={"detail": "Request payload too large."})
-                )
-        except ValueError:
-            return _apply_security_headers(
-                JSONResponse(status_code=400, content={"detail": "Invalid Content-Length header."})
-            )
-
-    # 2. Authentication (Protected REST endpoints and /mcp)
+    # 1. Authentication (Protected REST endpoints and /mcp; public health/metadata stay accessible)
     is_mcp = path == "/mcp" or path.startswith("/mcp/")
     is_public = (path in _PUBLIC_PATHS and method in ("GET", "HEAD"))
     provided_token = extract_bearer_token(request.headers.get("authorization"))
+    client_ip = resolve_client_ip(
+        request.client.host if request.client else None,
+        request.headers.get("x-forwarded-for"),
+        cfg.trusted_proxy_hops,
+    )
+    authenticated_token: str | None = None
 
     if is_mcp or not is_public:
+        if cfg.is_production and cfg.config_error:
+            # Details go to the server log only; never reveal which secret is missing to anonymous callers.
+            logger.error("Production security configuration error: %s", cfg.config_error)
+            return _apply_security_headers(
+                JSONResponse(
+                    status_code=503,
+                    content={"detail": "Server authentication is not configured."},
+                )
+            )
         expected_token = cfg.mcp_auth_token if is_mcp else cfg.api_auth_token
         if expected_token:
+            # Throttle repeated failed authentication attempts per client IP before checking the token.
+            fail_key = f"authfail:{client_ip}"
+            auth_allowed, fail_retry = AUTH_FAILURE_LIMITER.peek(fail_key, cfg.auth_failure_limit_rpm)
+            if not auth_allowed:
+                return _apply_security_headers(
+                    JSONResponse(
+                        status_code=429,
+                        content={"detail": "Too many failed authentication attempts. Please retry shortly."},
+                        headers={"Retry-After": str(fail_retry), "X-RateLimit-Remaining": "0"},
+                    )
+                )
             if not verify_bearer_token(provided_token, expected_token):
+                AUTH_FAILURE_LIMITER.check(fail_key, cfg.auth_failure_limit_rpm)
                 realm = "printy-mcp" if is_mcp else "printy-api"
                 return _apply_security_headers(
                     JSONResponse(
@@ -137,7 +246,8 @@ async def security_auth_ratelimit_middleware(request: Request, call_next: Any) -
                         headers={"WWW-Authenticate": f'Bearer realm="{realm}"'},
                     )
                 )
-        elif cfg.is_production and not cfg.allow_unauthenticated:
+            authenticated_token = provided_token
+        elif cfg.is_production:
             return _apply_security_headers(
                 JSONResponse(
                     status_code=503,
@@ -145,15 +255,17 @@ async def security_auth_ratelimit_middleware(request: Request, call_next: Any) -
                 )
             )
 
-    # 3. Sliding-window per-client Rate Limiting on operational routes
+    # 2. Sliding-window per-client Rate Limiting on operational routes.
+    # Buckets use the resolved client IP; a VERIFIED token is combined with the IP so callers sharing one
+    # token (e.g. many ChatGPT users) do not share one bucket, and unverified/random tokens never mint
+    # fresh buckets.
     remaining_rl: int | None = None
     if path not in _RATE_EXEMPT_PATHS:
-        if provided_token:
-            client_id = "tok:" + hashlib.sha256(provided_token.encode("utf-8")).hexdigest()[:16]
+        if authenticated_token:
+            token_digest = hashlib.sha256(authenticated_token.encode("utf-8")).hexdigest()[:16]
+            client_id = f"tok:{token_digest}:ip:{client_ip}"
         else:
-            xff = request.headers.get("x-forwarded-for", "").split(",")[0].strip()
-            host = xff or (request.client.host if request.client else "unknown")
-            client_id = f"ip:{host}"
+            client_id = f"ip:{client_ip}"
         allowed, remaining_rl, retry_after = GLOBAL_RATE_LIMITER.check(client_id, cfg.rate_limit_rpm)
         if not allowed:
             return _apply_security_headers(
@@ -164,15 +276,7 @@ async def security_auth_ratelimit_middleware(request: Request, call_next: Any) -
                 )
             )
 
-    # 4. Stream body-size check for chunked requests without Content-Length
-    if method in ("POST", "PUT", "PATCH") and not content_length:
-        body_bytes = await request.body()
-        if len(body_bytes) > max_body:
-            return _apply_security_headers(
-                JSONResponse(status_code=413, content={"detail": "Request payload too large."})
-            )
-
-    # 5. Enforce strict output/uploads filesystem sandboxing during remote HTTP & MCP execution
+    # 3. Enforce strict output/uploads filesystem sandboxing during remote HTTP & MCP execution
     io_token = _STRICT_REMOTE_IO.set(True)
     try:
         response = await call_next(request)
@@ -185,7 +289,8 @@ async def security_auth_ratelimit_middleware(request: Request, call_next: Any) -
     return response
 
 
-# Added after HTTP middleware so CORS wraps outermost (handles 401/413/429 responses cleanly)
+# Streaming body-size enforcement + CORS (CORS added last so it wraps outermost on all error responses)
+app.add_middleware(StreamingBodyLimitMiddleware)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=_startup_cfg.cors_allowed_origins,
@@ -651,6 +756,7 @@ def run_server() -> None:
     """Console entrypoint to run the combined FastAPI + Remote HTTP MCP server."""
     import uvicorn
 
+    validate_runtime_security()
     host = os.getenv("HOST", "0.0.0.0")
     port = int(os.getenv("PORT", "8000"))
     uvicorn.run("main:app", host=host, port=port, reload=False)

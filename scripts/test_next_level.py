@@ -109,6 +109,7 @@ def test_modules_1_to_4() -> None:
                 "--dry-run",
             ],
             text=True,
+            encoding="utf-8",
             capture_output=True,
             check=True,
         )
