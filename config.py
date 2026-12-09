@@ -59,8 +59,11 @@ class AppConfig:
     api_auth_token: str
     mcp_auth_token: str
     allow_unauthenticated: bool
+    config_error: str | None
     cors_allowed_origins: list[str]
     rate_limit_rpm: int
+    auth_failure_limit_rpm: int
+    trusted_proxy_hops: int
     max_json_body_bytes: int
     max_upload_bytes: int
     max_remote_image_bytes: int
@@ -77,8 +80,24 @@ def get_config() -> AppConfig:
     environment = "production" if raw_env in {"prod", "production"} else "development"
     public_base_url = os.getenv("PUBLIC_BASE_URL", "").strip().rstrip("/")
     api_token = os.getenv("API_AUTH_TOKEN", "").strip()
-    mcp_token = os.getenv("MCP_AUTH_TOKEN", "").strip() or api_token
-    allow_unauth = _parse_bool(os.getenv("ALLOW_UNAUTHENTICATED"), default=(environment != "production"))
+    raw_mcp_token = os.getenv("MCP_AUTH_TOKEN", "").strip()
+    mcp_token = raw_mcp_token if environment == "production" else (raw_mcp_token or api_token)
+
+    raw_allow_unauth = _parse_bool(os.getenv("ALLOW_UNAUTHENTICATED"), default=False)
+    config_error: str | None = None
+    if environment == "production":
+        allow_unauth = False
+        if raw_allow_unauth:
+            config_error = "ALLOW_UNAUTHENTICATED=true is rejected when ENVIRONMENT=production."
+        elif not api_token and not mcp_token:
+            config_error = "API_AUTH_TOKEN and MCP_AUTH_TOKEN are required when ENVIRONMENT=production."
+        elif not api_token:
+            config_error = "API_AUTH_TOKEN is required when ENVIRONMENT=production."
+        elif not mcp_token:
+            config_error = "MCP_AUTH_TOKEN is required when ENVIRONMENT=production."
+    else:
+        allow_unauth = _parse_bool(os.getenv("ALLOW_UNAUTHENTICATED"), default=True)
+
     cors_origins = _parse_origins(os.getenv("CORS_ALLOWED_ORIGINS"), environment, public_base_url)
 
     return AppConfig(
@@ -88,8 +107,14 @@ def get_config() -> AppConfig:
         api_auth_token=api_token,
         mcp_auth_token=mcp_token,
         allow_unauthenticated=allow_unauth,
+        config_error=config_error,
         cors_allowed_origins=cors_origins,
         rate_limit_rpm=_parse_int(os.getenv("RATE_LIMIT_RPM"), default=60, minimum=1),
+        auth_failure_limit_rpm=_parse_int(os.getenv("AUTH_FAILURE_LIMIT_RPM"), default=10, minimum=1),
+        # Number of trusted reverse proxies that append to X-Forwarded-For (Render = 1). 0 = ignore the header.
+        trusted_proxy_hops=_parse_int(
+            os.getenv("TRUSTED_PROXY_HOPS"), default=(1 if environment == "production" else 0), minimum=0
+        ),
         max_json_body_bytes=_parse_int(os.getenv("MAX_JSON_BODY_BYTES"), default=2 * 1024 * 1024, minimum=1024),
         max_upload_bytes=_parse_int(os.getenv("MAX_UPLOAD_BYTES"), default=15 * 1024 * 1024, minimum=4096),
         max_remote_image_bytes=_parse_int(
@@ -101,6 +126,14 @@ def get_config() -> AppConfig:
         max_vdp_records=_parse_int(os.getenv("MAX_VDP_RECORDS"), default=100, minimum=1),
         log_level=os.getenv("LOG_LEVEL", "INFO").strip().upper() or "INFO",
     )
+
+
+def validate_runtime_security(cfg: AppConfig | None = None) -> AppConfig:
+    """Validate mandatory production authentication config and raise RuntimeError on unsafe settings."""
+    resolved = cfg if cfg is not None else get_config()
+    if resolved.is_production and resolved.config_error:
+        raise RuntimeError(f"Production security configuration error: {resolved.config_error}")
+    return resolved
 
 
 class SecretRedactingFilter(logging.Filter):
