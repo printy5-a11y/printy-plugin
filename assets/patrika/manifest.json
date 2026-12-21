@@ -1,0 +1,92 @@
+[
+  {
+    "id": "ganesh_gold",
+    "filename": "ganesh_gold.png",
+    "width_px": 656,
+    "height_px": 877,
+    "dpi": 300,
+    "transparent_pct": 44.7,
+    "size_kb": 869.8
+  },
+  {
+    "id": "marigold_bell_garland",
+    "filename": "marigold_bell_garland.png",
+    "width_px": 161,
+    "height_px": 1092,
+    "dpi": 300,
+    "transparent_pct": 51.2,
+    "size_kb": 298.3
+  },
+  {
+    "id": "chaughada_shehnai",
+    "filename": "chaughada_shehnai.png",
+    "width_px": 843,
+    "height_px": 661,
+    "dpi": 300,
+    "transparent_pct": 42.3,
+    "size_kb": 888.8
+  },
+  {
+    "id": "peacock_lotus",
+    "filename": "peacock_lotus.png",
+    "width_px": 630,
+    "height_px": 860,
+    "dpi": 300,
+    "transparent_pct": 68.6,
+    "size_kb": 631.2
+  },
+  {
+    "id": "tutari_player",
+    "filename": "tutari_player.png",
+    "width_px": 339,
+    "height_px": 914,
+    "dpi": 300,
+    "transparent_pct": 57.9,
+    "size_kb": 330.0
+  },
+  {
+    "id": "banana_leaves_left",
+    "filename": "banana_leaves_left.png",
+    "width_px": 634,
+    "height_px": 723,
+    "dpi": 300,
+    "transparent_pct": 45.0,
+    "size_kb": 654.7
+  },
+  {
+    "id": "floral_corner_yellow",
+    "filename": "floral_corner_yellow.png",
+    "width_px": 768,
+    "height_px": 821,
+    "dpi": 300,
+    "transparent_pct": 78.8,
+    "size_kb": 515.4
+  },
+  {
+    "id": "scroll_banner_empty",
+    "filename": "scroll_banner_empty.png",
+    "width_px": 1156,
+    "height_px": 671,
+    "dpi": 300,
+    "transparent_pct": 36.5,
+    "size_kb": 801.1
+  },
+  {
+    "id": "temple_arch_frame",
+    "filename": "temple_arch_frame.png",
+    "width_px": 652,
+    "height_px": 865,
+    "dpi": 300,
+    "transparent_pct": 55.4,
+    "size_kb": 661.6
+  },
+  {
+    "id": "lotus_pink_cluster",
+    "filename": "lotus_pink_cluster.png",
+    "width_px": 661,
+    "height_px": 792,
+    "dpi": 300,
+    "transparent_pct": 53.3,
+    "size_kb": 662.8
+  }
+]

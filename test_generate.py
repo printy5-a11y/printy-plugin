@@ -177,6 +177,70 @@ def run_all_tests() -> None:
     print(f"[PASS] Marathi Wedding Card: {patrika_pdf}")
     print(f"       Prepress QA:          {qa_patrika.summary}")
 
+    # 3b-2. Photo-style Lagna Patrika 6x8 (pennants, name columns, badge, sections, transparent couple cutout)
+    from PIL import ImageDraw
+
+    couple_png = OUTPUT_DIR / "uploads" / "test_photo_patrika_couple.png"
+    couple_png.parent.mkdir(parents=True, exist_ok=True)
+    cutout = Image.new("RGBA", (600, 800), (0, 0, 0, 0))
+    ImageDraw.Draw(cutout).rounded_rectangle((80, 120, 520, 800), radius=90, fill=(176, 40, 52, 255))
+    cutout.save(couple_png)
+    try:
+        photo_req = DesignRequest(
+            template_name="wedding_patrika",
+            patrika_style="photo",
+            size="patrika_6x8",
+            font_pairing="wedding",
+            offer_text="॥ श्री गणेशाय नमः ॥",
+            bride_name="मीरा",
+            bride_details="श्री. अनिल पाटील यांची कन्या\nरा. कोथरूड, जि. पुणे.",
+            groom_name="आदित्य",
+            groom_details="श्री. सुरेश देशमुख यांचे सुपुत्र\nरा. बाणेर, जि. पुणे.",
+            headline="शुभविवाह",
+            subheadline="सोहळा",
+            body_text="या मंगल प्रसंगी आपण सहकुटुंब उपस्थित राहावे ही नम्र विनंती.",
+            patrika_sections=[
+                {"label": "स्थळ", "title": "मंगलम लॉन्स", "text": "कर्वे रोड, कोथरूड, पुणे."},
+                {"label": "हळदी समारंभ", "text": "शनिवार, दि. १९ डिसेंबर, सकाळी १० वा."},
+                {"label": "निमंत्रक", "title": "समस्त देशमुख परिवार"},
+            ],
+            corner_quote="नव्या नात्याची सुंदर सुरुवात ॥",
+            subject_photo_path=couple_png.name,
+            filename_prefix="sample_photo_patrika",
+        )
+        photo_res = engine.generate(photo_req)
+        qa_photo = engine.validate_prepress(
+            photo_res.pdf_filename, expected_bleed_mm=3.0, expected_width_mm=152.4, expected_height_mm=203.2
+        )
+        assert qa_photo.passed is True, qa_photo.summary
+        # Photo style must not divert into the generic 5-layer subject compositor
+        assert photo_res.subject_layer_applied is False
+        # pennant, invocation, 2 x (prefix, name, details), badge top, headline, ribbon, note, sections ...
+        assert qa_photo.text_object_count >= 15, qa_photo.summary
+        print(f"[PASS] Photo-style Lagna Patrika 6x8: {photo_res.pdf_filename} ({qa_photo.text_object_count} text blocks)")
+
+        # Theme presets + layout options (groom-first, photo left, muhurta line, ribbon labels, no-photo layout)
+        for theme, extra in (
+            ("peach_classic", {"name_order": "groom_first", "photo_position": "left", "subject_photo_path": couple_png.name}),
+            ("royal_maroon", {"subject_photo_path": None}),
+        ):
+            theme_req = photo_req.model_copy(
+                update={
+                    "patrika_theme": theme,
+                    "muhurta_text": "रविवार, दि. २० डिसेंबर २०२६ रोजी सायं. ६:१५ वा.",
+                    "filename_prefix": f"sample_photo_patrika_{theme}",
+                    **extra,
+                }
+            )
+            theme_res = engine.generate(theme_req)
+            qa_theme = engine.validate_prepress(
+                theme_res.pdf_filename, expected_bleed_mm=3.0, expected_width_mm=152.4, expected_height_mm=203.2
+            )
+            assert qa_theme.passed is True, qa_theme.summary
+            print(f"[PASS] Photo patrika theme '{theme}': {theme_res.pdf_filename}")
+    finally:
+        couple_png.unlink(missing_ok=True)
+
     # 3c. T-Shirt Print 11x14 inch (0mm DTG artboard)
     tshirt_req = DesignRequest(
         template_name="tshirt_print_11x14",

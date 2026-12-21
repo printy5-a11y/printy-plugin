@@ -27,6 +27,11 @@ dependencies = [
     "pywin32>=306; sys_platform == 'win32'",
 ]
 
+[project.optional-dependencies]
+# Automatic couple-photo background removal (photo patrika). Heavy (onnxruntime + scipy); kept out of
+# requirements.txt so the Render Free image stays small. Engine pins the Apache-2.0 u2net_human_seg model.
+rembg = ["rembg[cpu]>=2.0.60"]
+
 [project.scripts]
 print-design-mcp = "mcp_server:main"
 print-design-api = "main:run_server"

@@ -484,6 +484,18 @@ def _validate_cmyk_list(value: Optional[list[float]], field_name: str) -> Option
     return floats
 
 
+class PatrikaSection(BaseModel):
+    """One labelled detail block on a photo-style Lagna Patrika (e.g. स्थळ, हळदी समारंभ, निमंत्रक)."""
+
+    label: str = Field(..., min_length=1, max_length=40, description="Short gold pill label, e.g. 'स्थळ' or 'हळदी समारंभ'.")
+    title: Optional[str] = Field(
+        default=None,
+        max_length=90,
+        description="Optional highlighted red title line, e.g. venue name 'श्री सोमेश्वर मंगल कार्यालय'.",
+    )
+    text: str = Field(default="", max_length=320, description="Detail lines (newline separated).")
+
+
 class DesignRequest(BaseModel):
     """Structured request payload for generating a print-ready CMYK vector PDF and font bundle."""
 
@@ -707,6 +719,82 @@ class DesignRequest(BaseModel):
     finish_type: Literal["none", "matte_lamination", "velvet_touch", "spot_uv", "gold_foil", "rounded_corners_5mm"] = Field(
         default="none",
         description="Specialty press finish; 'spot_uv' and 'gold_foil' emit a dedicated 'Layer - Spot Finish' in blueprint JSON.",
+    )
+    patrika_style: Literal["classic", "photo"] = Field(
+        default="classic",
+        description=(
+            "wedding_patrika only. 'classic' = symmetric bordered card. 'photo' = traditional photo patrika: "
+            "hanging corner pennants, bride (left) / groom (right) name columns with family details, a maroon "
+            "'शुभविवाह' badge (headline) with ribbon (subheadline), invitation note (body_text), labelled "
+            "patrika_sections and the couple photo (subject_photo_path) at bottom-right."
+        ),
+    )
+    patrika_theme: Literal["haldi_watercolor", "peach_classic", "royal_maroon", "cinematic_mandap"] = Field(
+        default="haldi_watercolor",
+        description=(
+            "Photo patrika theme preset: 'haldi_watercolor' (yellow watercolour, saffron pennants, white name panel, "
+            "maroon cloud badge, gold pill labels), 'peach_classic' (peach paper, cream temple-arch frame, green "
+            "details, maroon ribbon labels, ornamental bottom border), 'royal_maroon' (maroon top band with gold "
+            "drapes and cream names, cream scalloped arch below, maroon ribbon labels), or 'cinematic_mandap' "
+            "(dark emerald-bronze temple mandap backdrop, center-top hero couple, stacked 3D gold names + details, "
+            "maroon scroll plaque, scalloped cream lower panel with tutari players)."
+        ),
+    )
+    frame_style: Optional[Literal["panel", "arch", "scallop"]] = Field(
+        default=None, description="Photo patrika: override the theme's frame ('panel', 'arch' or 'scallop')."
+    )
+    label_style: Optional[Literal["gold_pill", "maroon_ribbon"]] = Field(
+        default=None, description="Photo patrika: override the theme's section label style."
+    )
+    photo_position: Literal["right", "left"] = Field(
+        default="right", description="Photo patrika: side of the bottom zone used by the couple photo."
+    )
+    name_order: Literal["bride_first", "groom_first"] = Field(
+        default="bride_first", description="Photo patrika: 'bride_first' puts the bride on the left column."
+    )
+    muhurta_text: Optional[str] = Field(
+        default=None,
+        max_length=160,
+        description="Photo patrika: prominent wedding date + muhurta line under the badge (newline allowed).",
+    )
+    bride_prefix: str = Field(default="चि.सौ.कां.", max_length=30, description="Photo patrika: bride honorific prefix.")
+    bride_name: Optional[str] = Field(default=None, max_length=40, description="Photo patrika: bride's first name.")
+    bride_details: Optional[str] = Field(
+        default=None, max_length=300, description="Photo patrika: bride's parents / village lines (newline separated)."
+    )
+    groom_prefix: str = Field(default="चि.", max_length=30, description="Photo patrika: groom honorific prefix.")
+    groom_name: Optional[str] = Field(default=None, max_length=40, description="Photo patrika: groom's first name.")
+    groom_details: Optional[str] = Field(
+        default=None, max_length=300, description="Photo patrika: groom's parents / village lines (newline separated)."
+    )
+    badge_top_text: str = Field(default="यांचा", max_length=30, description="Photo patrika: small line above the badge headline.")
+    patrika_sections: Optional[list[PatrikaSection]] = Field(
+        default=None,
+        max_length=5,
+        description="Photo patrika: up to 5 labelled blocks (स्थळ, शुभमुहूर्त, हळदी समारंभ, निमंत्रक ...).",
+    )
+    corner_left_text: str = Field(
+        default="शुभ\nविवाह\nनिमंत्रण", max_length=60, description="Photo patrika: text on the top-left hanging pennant."
+    )
+    corner_quote: Optional[str] = Field(
+        default=None, max_length=160, description="Photo patrika: optional short verse on a top-right pennant."
+    )
+    header_art_path: Optional[str] = Field(
+        default=None,
+        max_length=512,
+        description=(
+            "Photo patrika: optional built-in preset (e.g. 'patrika:ganesh_gold'), uploaded asset name, or public "
+            "HTTP(S) URL of header artwork (transparent PNG) shown above the names. Defaults to bundled "
+            "ganesh_gold.png when use_patrika_elements=True."
+        ),
+    )
+    use_patrika_elements: bool = Field(
+        default=True,
+        description=(
+            "wedding_patrika: when True, decorates classic and photo invitations with the bundled original "
+            "300 DPI transparent PNG elements from assets/patrika/ (Ganesh, marigold garlands, banana leaves, "
+            "floral corners, lotus, chaughada/shehnai, tutari, peacock). Set False for pure vector minimalism."
+        ),
     )
     filename_prefix: Optional[str] = Field(
         default=None,

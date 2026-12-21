@@ -38,7 +38,7 @@ try:
 except Exception:
     segno = None  # type: ignore[assignment]
 
-from config import BASE_DIR, FONTS_DIR, OUTPUT_DIR, UPLOADS_DIR
+from config import BASE_DIR, FONTS_DIR, OUTPUT_DIR, PATRIKA_ASSETS_DIR, UPLOADS_DIR
 from face_detector import detect_faces_and_safe_zones, generate_clean_background
 from security import (
     resolve_safe_path,
@@ -51,6 +51,7 @@ from templates import (
     DesignGenerationResponse,
     DesignRequest,
     FaceDriftAssessmentResponse,
+    PatrikaSection,
     PrepressCheckItem,
     PrepressValidationResponse,
     resolve_page_spec,
@@ -58,6 +59,303 @@ from templates import (
 from vision_qa import inspect_design_visuals, render_pdf_preview
 
 logger = logging.getLogger(__name__)
+
+_PATRIKA_ASSET_NAMES: frozenset[str] = frozenset(
+    {
+        "ganesh_gold",
+        "marigold_bell_garland",
+        "chaughada_shehnai",
+        "peacock_lotus",
+        "tutari_player",
+        "banana_leaves_left",
+        "floral_corner_yellow",
+        "scroll_banner_empty",
+        "temple_arch_frame",
+        "lotus_pink_cluster",
+    }
+)
+_PATRIKA_ASSET_CACHE: dict[str, Image.Image] = {}
+
+
+def _resolve_patrika_preset(source: str) -> Optional[Path]:
+    """Safely resolve a bundled patrika asset preset (e.g. 'patrika:ganesh_gold' or 'ganesh_gold.png')."""
+    raw = (source or "").strip()
+    if raw.lower().startswith("patrika:"):
+        raw = raw.split(":", 1)[1].strip()
+    key = raw[:-4] if raw.lower().endswith(".png") else raw
+    key = key.strip().lower()
+    if key not in _PATRIKA_ASSET_NAMES:
+        return None
+    candidate = (PATRIKA_ASSETS_DIR / f"{key}.png").resolve()
+    if candidate.parent != PATRIKA_ASSETS_DIR.resolve() or not candidate.is_file():
+        return None
+    return candidate
+
+
+def _load_patrika_asset(name: str) -> Optional[Image.Image]:
+    """Load and cache a bundled RGBA PNG from assets/patrika/."""
+    key = name[:-4] if name.lower().endswith(".png") else name
+    key = key.strip().lower()
+    if key in _PATRIKA_ASSET_CACHE:
+        return _PATRIKA_ASSET_CACHE[key]
+    path = _resolve_patrika_preset(key)
+    if path is None:
+        return None
+    img = Image.open(path).convert("RGBA")
+    _PATRIKA_ASSET_CACHE[key] = img
+    return img
+
+
+_PATRIKA_CALLIGRAPHY_CANDIDATES: tuple[str, ...] = (
+    "marathi_calligraphy.ttf",
+    "calligraphy.ttf",
+    "RozhaOne-Regular.ttf",
+    "Kalam-Bold.ttf",
+    "TiroDevanagariMarathi-Regular.ttf",
+    "YatraOne-Regular.ttf",
+)
+_GOLD_WORD_CACHE: dict[tuple[str, str, int], Image.Image] = {}
+
+
+def _resolve_patrika_display_font() -> Optional[Path]:
+    """Pick a user drop-in calligraphy TTF if present, else best bundled Devanagari display TTF."""
+    for fname in _PATRIKA_CALLIGRAPHY_CANDIDATES:
+        candidate = (FONTS_DIR / fname).resolve()
+        if candidate.parent == FONTS_DIR.resolve() and candidate.is_file():
+            return candidate
+    return None
+
+
+def _render_metallic_gold_text(
+    text: str,
+    font_pt: float = 68.0,
+    dpi: int = 300,
+    stroke_px: int = 5,
+    shadow_offset: tuple[int, int] = (5, 7),
+    shadow_blur: int = 10,
+    glow_rgb: Optional[tuple[int, int, int]] = None,
+) -> Optional[Image.Image]:
+    """Render HarfBuzz-shaped Devanagari display text as a 3D metallic gold foil RGBA PNG."""
+    clean = (text or "").strip()
+    if not clean or not HAS_HARFBUZZ or shapeStr is None:
+        return None
+    font_file = _resolve_patrika_display_font()
+    if font_file is None:
+        return None
+    cache_key = (clean, font_file.name, int(round(font_pt)))
+    if cache_key in _GOLD_WORD_CACHE and glow_rgb is None:
+        return _GOLD_WORD_CACHE[cache_key]
+
+    try:
+        import cv2
+        import numpy as np
+        import pymupdf
+
+        fname = f"PatGold_{font_file.stem}"
+        if fname not in pdfmetrics.getRegisteredFontNames():
+            pdfmetrics.registerFont(TTFont(fname, str(font_file)))
+
+        shaped = shapeStr(clean, fname, font_pt)
+        w_pt = max(60.0, pdfmetrics.stringWidth(shaped, fname, font_pt) + 54.0)
+        h_pt = font_pt * 2.15
+
+        buf = io.BytesIO()
+        gc = Canvas(buf, pagesize=(w_pt, h_pt))
+        gc.setFillColorRGB(0.0, 0.0, 0.0)
+        tx = gc.beginText(27.0, h_pt * 0.36)
+        tx.setFont(fname, font_pt)
+        tx.textLine(shaped)
+        gc.drawText(tx)
+        gc.showPage()
+        gc.save()
+
+        doc = pymupdf.open(stream=buf.getvalue(), filetype="pdf")
+        zoom = dpi / 72.0
+        pix = doc[0].get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), alpha=True)
+        alpha = (
+            np.frombuffer(pix.samples, dtype=np.uint8)
+            .reshape(pix.height, pix.width, pix.n)[:, :, -1]
+            .astype(np.float32)
+            / 255.0
+        )
+        ys, xs = np.where(alpha > 0.05)
+        if len(xs) == 0:
+            return None
+        pad = max(24, stroke_px + shadow_blur * 2 + 12)
+        y0, y1 = max(0, int(ys.min()) - pad), min(alpha.shape[0], int(ys.max()) + pad)
+        x0, x1 = max(0, int(xs.min()) - pad), min(alpha.shape[1], int(xs.max()) + pad)
+        mask = alpha[y0:y1, x0:x1]
+        H_px, W_px = mask.shape
+
+        sx, sy = shadow_offset
+        sh_src = np.zeros_like(mask)
+        xd0, xd1 = max(0, sx), min(W_px, W_px + sx)
+        yd0, yd1 = max(0, sy), min(H_px, H_px + sy)
+        xs0, xs1 = max(0, -sx), min(W_px, W_px - sx)
+        ys0, ys1 = max(0, -sy), min(H_px, H_px - sy)
+        sh_src[yd0:yd1, xd0:xd1] = mask[ys0:ys1, xs0:xs1]
+        sh_alpha = np.clip(cv2.GaussianBlur(sh_src, (0, 0), shadow_blur) * 0.90, 0.0, 1.0)
+
+        k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (stroke_px * 2 + 1, stroke_px * 2 + 1))
+        stroke_alpha = cv2.dilate(mask, k)
+
+        gy = np.linspace(0.0, 1.0, max(1, int(ys.max() - ys.min()) + 1), dtype=np.float32)
+        full_t = np.zeros((H_px, 1), dtype=np.float32)
+        ry0 = max(0, int(ys.min()) - y0)
+        ry1 = ry0 + len(gy)
+        full_t[ry0 : min(H_px, ry1), 0] = gy[: min(H_px, ry1) - ry0]
+        if ry1 < H_px:
+            full_t[ry1:, 0] = 1.0
+
+        stops = np.array([0.0, 0.24, 0.48, 0.54, 0.78, 1.0], dtype=np.float32)
+        cols = np.array(
+            [
+                [255, 246, 188],
+                [246, 210, 108],
+                [198, 136, 30],
+                [255, 236, 158],
+                [182, 112, 22],
+                [120, 68, 14],
+            ],
+            dtype=np.float32,
+        )
+        grad = np.zeros((H_px, W_px, 3), dtype=np.float32)
+        for ch in range(3):
+            grad[:, :, ch] = np.interp(full_t, stops, cols[:, ch])
+
+        canvas_rgba = np.zeros((H_px, W_px, 4), dtype=np.float32)
+
+        def _over(rgb_arr: np.ndarray, a_arr: np.ndarray) -> None:
+            out_a = a_arr + canvas_rgba[:, :, 3] * (1.0 - a_arr)
+            safe = np.maximum(out_a, 1e-6)
+            canvas_rgba[:, :, :3] = (
+                rgb_arr * a_arr[:, :, None] + canvas_rgba[:, :, :3] * canvas_rgba[:, :, 3:4] * (1.0 - a_arr[:, :, None])
+            ) / safe[:, :, None]
+            canvas_rgba[:, :, 3] = out_a
+
+        if glow_rgb is not None:
+            glow_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (19, 19))
+            glow_a = np.clip(cv2.GaussianBlur(cv2.dilate(mask, glow_k), (0, 0), 16) * 0.78, 0.0, 1.0)
+            _over(np.full((H_px, W_px, 3), glow_rgb, dtype=np.float32), glow_a)
+
+        _over(np.full((H_px, W_px, 3), [30, 10, 6], dtype=np.float32), sh_alpha)
+        _over(np.full((H_px, W_px, 3), [68, 22, 10], dtype=np.float32), stroke_alpha)
+        _over(grad, mask)
+
+        out_img = Image.fromarray(
+            np.clip(np.dstack([canvas_rgba[:, :, :3], canvas_rgba[:, :, 3] * 255.0]), 0, 255).astype(np.uint8),
+            mode="RGBA",
+        )
+        if glow_rgb is None:
+            _GOLD_WORD_CACHE[cache_key] = out_img
+        return out_img
+    except Exception as exc:
+        logger.warning("Metallic gold headline fallback to vector (%s)", exc)
+        return None
+
+
+def _draw_gold_word(
+    c: Canvas,
+    text: str,
+    x: float,
+    y_top: float,
+    box_w: float,
+    box_h: float,
+    *,
+    align_x: str = "center",
+    font_pt: float = 68.0,
+    glow_rgb: Optional[tuple[int, int, int]] = None,
+) -> bool:
+    """Draw a 3D metallic gold foil word fitted inside (x, y_top-box_h, box_w, box_h)."""
+    im = _render_metallic_gold_text(text, font_pt=font_pt, glow_rgb=glow_rgb)
+    if im is None:
+        return False
+    aspect = im.width / max(1, im.height)
+    dw, dh = (box_h * aspect, box_h) if box_h * aspect <= box_w else (box_w, box_w / aspect)
+    if align_x == "left":
+        dx = x
+    elif align_x == "right":
+        dx = x + (box_w - dw)
+    else:
+        dx = x + (box_w - dw) / 2.0
+    dy = y_top - dh - (box_h - dh) * 0.5
+    buf = io.BytesIO()
+    im.save(buf, format="PNG")
+    buf.seek(0)
+    c.drawImage(ImageReader(buf), dx, dy, width=dw, height=dh, mask="auto")
+    return True
+
+
+def _draw_contact_shadow(c: Canvas, cx: float, cy: float, rx: float, ry: float, opacity: float = 0.45) -> None:
+    """Draw a soft elliptical Gaussian contact shadow beneath resting props."""
+    import numpy as np
+
+    W_s, H_s = 160, 64
+    yy, xx = np.mgrid[0:H_s, 0:W_s].astype(np.float32)
+    nx = (xx - W_s / 2.0) / (W_s * 0.44)
+    ny = (yy - H_s / 2.0) / (H_s * 0.40)
+    dist2 = nx * nx + ny * ny
+    alpha = np.clip(np.exp(-dist2 * 2.6) * opacity * 255.0, 0, 255).astype(np.uint8)
+    rgba = np.zeros((H_s, W_s, 4), dtype=np.uint8)
+    rgba[:, :, 0] = 28
+    rgba[:, :, 1] = 10
+    rgba[:, :, 2] = 6
+    rgba[:, :, 3] = alpha
+    buf = io.BytesIO()
+    Image.fromarray(rgba, mode="RGBA").save(buf, format="PNG")
+    buf.seek(0)
+    c.drawImage(ImageReader(buf), cx - rx, cy - ry, width=2 * rx, height=2 * ry, mask="auto")
+
+
+def _draw_patrika_asset(
+    c: Canvas,
+    name: str,
+    x: float,
+    y: float,
+    box_w: float,
+    box_h: float,
+    *,
+    align_x: str = "center",
+    align_y: str = "center",
+    flip_x: bool = False,
+    flip_y: bool = False,
+    opacity: float = 1.0,
+) -> bool:
+    """Draw a cached transparent RGBA PNG from assets/patrika/ fitted inside (x, y, box_w, box_h)."""
+    img = _load_patrika_asset(name)
+    if img is None or box_w <= 0 or box_h <= 0:
+        return False
+    work = img
+    if flip_x:
+        work = ImageOps.mirror(work)
+    if flip_y:
+        work = ImageOps.flip(work)
+    if opacity < 0.999:
+        alpha = work.getchannel("A").point(lambda a: int(round(a * max(0.0, min(1.0, opacity)))))
+        work = work.copy()
+        work.putalpha(alpha)
+
+    aspect = work.width / max(1, work.height)
+    dw, dh = (box_h * aspect, box_h) if box_h * aspect <= box_w else (box_w, box_w / aspect)
+    if align_x == "left":
+        dx = x
+    elif align_x == "right":
+        dx = x + (box_w - dw)
+    else:
+        dx = x + (box_w - dw) / 2.0
+
+    if align_y == "bottom":
+        dy = y
+    elif align_y == "top":
+        dy = y + (box_h - dh)
+    else:
+        dy = y + (box_h - dh) / 2.0
+
+    buf = io.BytesIO()
+    work.save(buf, format="PNG")
+    buf.seek(0)
+    c.drawImage(ImageReader(buf), dx, dy, width=dw, height=dh, mask="auto")
+    return True
 
 FONT_DOWNLOAD_URLS: dict[str, str] = {
     "NotoSans-Regular.ttf": (
@@ -106,6 +404,26 @@ def _clamp_tic(values: Sequence[float], max_tic: float = 300.0) -> list[float]:
         else:
             clamped = [0.0, 0.0, 0.0, round(min(100.0, max_tic), 2)]
     return clamped
+
+
+_REMBG_SESSION: Any = None
+
+
+def _rembg_remove(img: Image.Image) -> Image.Image:
+    """Remove a photo background with rembg using an explicitly chosen, commercially licensed model.
+
+    rembg's default model can change between releases (2.0.9x defaults to the ~1 GB BRIA RMBG-2.0, which is
+    licensed for non-commercial use only). We pin the Apache-2.0 'u2net_human_seg' model (~176 MB), which is
+    tuned for people; override with the REMBG_MODEL environment variable if needed.
+    """
+    import os
+
+    import rembg  # type: ignore[import-not-found]
+
+    global _REMBG_SESSION
+    if _REMBG_SESSION is None:
+        _REMBG_SESSION = rembg.new_session(os.getenv("REMBG_MODEL", "u2net_human_seg"))
+    return rembg.remove(img, session=_REMBG_SESSION).convert("RGBA")
 
 
 def _cmyk(values: Sequence[float]) -> CMYKColor:
@@ -597,7 +915,7 @@ class PrintDesignEngine:
                 try:
                     import rembg  # type: ignore[import-not-found]
 
-                    img = rembg.remove(img).convert("RGBA")
+                    img = _rembg_remove(img)
                 except ImportError:
                     logger.warning(
                         "auto_remove_bg=True requested, but 'rembg' is not installed. "
@@ -3086,6 +3404,14 @@ class PrintDesignEngine:
         has_bg_image: bool,
     ) -> None:
         """Symmetric Indian / Marathi / Hindi / English Wedding Invitation (Patrika) layout."""
+        if req.patrika_style == "photo":
+            self._render_wedding_photo_patrika(
+                c=c, used_fonts=used_fonts, req=req, bg_cmyk=bg_cmyk, primary_cmyk=primary_cmyk,
+                trim_x0=trim_x0, trim_y0=trim_y0, trim_w=trim_w, trim_h=trim_h,
+                bleed_x0=bleed_x0, bleed_y0=bleed_y0, bleed_w=bleed_w, bleed_h=bleed_h,
+                has_bg_image=has_bg_image,
+            )
+            return
         outer_pad = max(6.0 * mm, min(trim_w, trim_h) * 0.065)
         inner_gap = max(2.0 * mm, outer_pad * 0.28)
         content_pad = outer_pad + inner_gap + max(5.5 * mm, min(trim_w, trim_h) * 0.065)
@@ -3146,6 +3472,31 @@ class PrintDesignEngine:
         top_y = trim_y0 + trim_h - content_pad
         bot_y = trim_y0 + content_pad
 
+        # Bundled original 300 DPI transparent PNG patrika ornaments (classic style)
+        if req.use_patrika_elements:
+            corner_sz = min(trim_w, trim_h) * 0.165
+            ix0 = fx0 + inner_gap + 0.6 * mm
+            iy0 = fy0 + inner_gap + 0.6 * mm
+            iw = fw - 2 * inner_gap - 1.2 * mm
+            ih = fh - 2 * inner_gap - 1.2 * mm
+            _draw_patrika_asset(
+                c, "floral_corner_yellow", ix0, iy0 + ih - corner_sz, corner_sz, corner_sz,
+                align_x="left", align_y="top", opacity=0.92,
+            )
+            _draw_patrika_asset(
+                c, "floral_corner_yellow", ix0 + iw - corner_sz, iy0 + ih - corner_sz, corner_sz, corner_sz,
+                align_x="right", align_y="top", flip_x=True, opacity=0.92,
+            )
+            leaf_sz = min(trim_w, trim_h) * 0.145
+            _draw_patrika_asset(
+                c, "banana_leaves_left", ix0, iy0, leaf_sz, leaf_sz,
+                align_x="left", align_y="bottom", opacity=0.72,
+            )
+            _draw_patrika_asset(
+                c, "banana_leaves_left", ix0 + iw - leaf_sz, iy0, leaf_sz, leaf_sz,
+                align_x="right", align_y="bottom", flip_x=True, opacity=0.72,
+            )
+
         text_ink = _contrast_text_cmyk(bg_cmyk)
         muted_ink = _muted_text_cmyk(bg_cmyk)
         accent_ink = (
@@ -3155,6 +3506,34 @@ class PrintDesignEngine:
         )
 
         cur_y = top_y
+        # Optional header artwork (built-in Ganesh PNG or uploaded preset)
+        if req.header_art_path or (req.use_patrika_elements and trim_h >= 115.0 * mm):
+            art_h = min(22.0 * mm, trim_h * 0.125)
+            art_w = min(24.0 * mm, safe_w * 0.28)
+            drawn = False
+            if req.header_art_path:
+                preset = _resolve_patrika_preset(req.header_art_path)
+                if preset is not None:
+                    drawn = _draw_patrika_asset(
+                        c, preset.stem, safe_x + (safe_w - art_w) / 2.0, cur_y - art_h, art_w, art_h,
+                        align_x="center", align_y="center",
+                    )
+                else:
+                    art_img, _ = self._load_rgba_asset(req.header_art_path)
+                    aspect = art_img.width / max(1, art_img.height)
+                    dw, dh = (art_h * aspect, art_h) if art_h * aspect <= art_w else (art_w, art_w / aspect)
+                    buf = io.BytesIO()
+                    art_img.save(buf, format="PNG")
+                    buf.seek(0)
+                    c.drawImage(ImageReader(buf), safe_x + (safe_w - dw) / 2.0, cur_y - dh, width=dw, height=dh, mask="auto")
+                    drawn = True
+            else:
+                drawn = _draw_patrika_asset(
+                    c, "ganesh_gold", safe_x + (safe_w - art_w) / 2.0, cur_y - art_h, art_w, art_h,
+                    align_x="center", align_y="center",
+                )
+            if drawn:
+                cur_y -= art_h + content_pad * 0.22
         # Auspicious invocation / Header tag (e.g. "॥ श्री गणेशाय नमः ॥")
         if req.offer_text:
             cur_y, _, _ = self._draw_text_block(
@@ -3229,6 +3608,1161 @@ class PrintDesignEngine:
                 min_font_size=6.0, leading_ratio=1.25, bold=True, align="center",
                 color_cmyk=muted_ink,
             )
+
+    # ------------------------------------------------------------------
+    # Photo-style Lagna Patrika (wedding_patrika + patrika_style="photo")
+    # ------------------------------------------------------------------
+    def _load_rgba_asset(self, source: str, *, try_remove_bg: bool = False) -> tuple[Image.Image, bool]:
+        """Load a bundled patrika preset or sandboxed/SSRF-safe image as RGBA and report transparency."""
+        preset_path = _resolve_patrika_preset(source)
+        if preset_path is not None:
+            return Image.open(preset_path).convert("RGBA"), True
+        img = Image.open(io.BytesIO(safe_load_image_bytes(source)))
+        img = ImageOps.exif_transpose(img).convert("RGBA")
+        has_alpha = img.getchannel("A").getextrema()[0] < 250
+        if not has_alpha and try_remove_bg:
+            try:
+                import rembg  # type: ignore[import-not-found]
+
+                img = _rembg_remove(img)
+                has_alpha = img.getchannel("A").getextrema()[0] < 250
+            except ImportError:
+                logger.warning("auto_remove_bg requested but 'rembg' is not installed; using framed photo.")
+            except Exception as exc:  # pragma: no cover - depends on optional model download
+                logger.warning("rembg background removal skipped (%s); using framed photo.", exc)
+        return img, has_alpha
+
+    def _render_cinematic_mandap_patrika(
+        self,
+        c: Canvas,
+        used_fonts: set[Path],
+        req: DesignRequest,
+        bg_cmyk: list[float],
+        primary_cmyk: list[float],
+        trim_x0: float,
+        trim_y0: float,
+        trim_w: float,
+        trim_h: float,
+        bleed_x0: float,
+        bleed_y0: float,
+        bleed_w: float,
+        bleed_h: float,
+        has_bg_image: bool,
+    ) -> None:
+        """Full-bleed royal Marathi poster patrika with 3D metallic gold foil titles & warm amber vignette."""
+        import numpy as np
+
+        W, H = trim_w, trim_h
+        s = H / (203.2 * mm)
+        top = trim_y0 + H
+
+        def Y(frac: float) -> float:
+            return top - frac * H
+
+        def X(frac: float) -> float:
+            return trim_x0 + frac * W
+
+        # Rich vibrant royal palette
+        emerald_dark = [86.0, 42.0, 62.0, 52.0]
+        maroon_bright = [8.0, 96.0, 88.0, 10.0]
+        kumkum = [0.0, 92.0, 88.0, 0.0]  # vibrant red surviving <18pt clamp
+        gold = [5.0, 26.0, 86.0, 2.0]
+        gold_bright = [0.0, 14.0, 68.0, 0.0]
+        cream = [0.0, 2.0, 8.0, 0.0]
+        white = [0.0, 0.0, 0.0, 0.0]
+        ink_k = [0.0, 0.0, 0.0, 100.0]
+
+        def text(
+            txt: str, x: float, y_top: float, w: float, max_h: float,
+            size: float, min_size: float, color: Sequence[float],
+            *, bold: bool = False, lead: float = 1.25, align: str = "center",
+            strong: bool = False, role: str = "text",
+        ) -> float:
+            token = _ACTIVE_FONT_PAIRING.set(("clean", req.template_name)) if strong else None
+            try:
+                bottom, _, _ = self._draw_text_block(
+                    c, used_fonts, txt,
+                    x=x, y_top=y_top, max_width=w, max_height=max_h,
+                    base_font_size=size * s, min_font_size=min_size * s,
+                    leading_ratio=lead, bold=bold or strong, align=align,
+                    color_cmyk=color, role=role,
+                )
+            finally:
+                if token is not None:
+                    _ACTIVE_FONT_PAIRING.reset(token)
+            return bottom
+
+        # ---- Layer 1: Vibrant Emerald-Teal Palace Backdrop (NO muddy darkening!) ----
+        wave_frac = 0.628
+        wave_y = Y(wave_frac)
+        c.saveState()
+        c.setFillColor(_cmyk(emerald_dark))
+        c.rect(bleed_x0, bleed_y0, bleed_w, bleed_h, stroke=0, fill=1)
+        if not has_bg_image:
+            bg_file = (PATRIKA_ASSETS_DIR / "backgrounds" / "emerald_mandap_bg.jpg").resolve()
+            if bg_file.is_file():
+                bg_img = Image.open(bg_file).convert("RGB")
+                target_ratio = bleed_w / max(1.0, bleed_h)
+                src_ratio = bg_img.width / max(1, bg_img.height)
+                if src_ratio > target_ratio:
+                    nw = int(bg_img.height * target_ratio)
+                    ox = (bg_img.width - nw) // 2
+                    bg_img = bg_img.crop((ox, 0, ox + nw, bg_img.height))
+                else:
+                    nh = int(bg_img.width / target_ratio)
+                    oy = max(0, int((bg_img.height - nh) * 0.14))
+                    bg_img = bg_img.crop((0, oy, bg_img.width, oy + nh))
+
+                arr = np.array(bg_img, dtype=np.float32)
+                bh_px, bw_px, _ = arr.shape
+                # Boost teal-emerald richness & subtle warm golden highlights (vibrant jewel tone!)
+                arr[:, :, 0] *= 1.06
+                arr[:, :, 1] *= 1.18
+                arr[:, :, 2] *= 1.16
+
+                # Warm radial golden glow behind center-top hero zone (y=0.22, x=0.50)
+                yy = np.linspace(0.0, 1.0, bh_px, dtype=np.float32)[:, None]
+                xx = np.linspace(0.0, 1.0, bw_px, dtype=np.float32)[None, :]
+                r2 = ((xx - 0.50) / 0.36) ** 2 + ((yy - 0.22) / 0.26) ** 2
+                glow = np.exp(-r2 * 1.4)[:, :, None] * 0.42
+                gold_rgb = np.array([255.0, 212.0, 132.0], dtype=np.float32)[None, None, :]
+                arr = arr * (1.0 - glow) + gold_rgb * glow
+
+                # Gentle warm espresso fade strictly across the bottom name zone (y=0.40..0.64)
+                fade = (np.clip((yy - 0.38) / 0.28, 0.0, 1.0) ** 1.35)[:, :, None] * 0.52
+                espresso_rgb = np.array([48.0, 22.0, 14.0], dtype=np.float32)[None, None, :]
+                arr = arr * (1.0 - fade) + espresso_rgb * fade
+
+                bg_out = Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8), mode="RGB").convert("CMYK")
+                buf = io.BytesIO()
+                bg_out.save(buf, format="JPEG", quality=92)
+                buf.seek(0)
+                c.drawImage(ImageReader(buf), bleed_x0, bleed_y0, width=bleed_w, height=bleed_h)
+        c.restoreState()
+
+        # ---- Layer 2: Hero Center-Top Couple Cutout OR Clean Glowing Ganesh ----
+        has_photo = bool(req.subject_photo_path)
+        if has_photo:
+            assert req.subject_photo_path is not None
+            img, has_alpha = self._load_rgba_asset(req.subject_photo_path, try_remove_bg=req.auto_remove_bg)
+            recorder = _BLUEPRINT_RECORDER.get()
+            trim_y1 = trim_y0 + H
+            if has_alpha:
+                arr_p = np.array(img, dtype=np.float32)
+                arr_p[:, :, 0] = np.clip(arr_p[:, :, 0] * 1.03, 0, 255)
+                arr_p[:, :, 2] = np.clip(arr_p[:, :, 2] * 0.96, 0, 255)
+                if req.subject_bottom_feather:
+                    fh_px = max(1, int(arr_p.shape[0] * 0.24))
+                    ramp = np.linspace(1.0, 0.0, fh_px, dtype=np.float32)[:, None]
+                    arr_p[-fh_px:, :, 3] *= ramp
+                blended = Image.fromarray(arr_p.astype(np.uint8), mode="RGBA")
+                box_w, box_h = W * 0.72, 0.45 * H
+                aspect = blended.width / max(1, blended.height)
+                dw, dh = (box_h * aspect, box_h) if box_h * aspect <= box_w else (box_w, box_w / aspect)
+                dx, dy = X(0.5) - dw / 2.0, Y(0.475)
+                pbuf = io.BytesIO()
+                blended.save(pbuf, format="PNG")
+                sidecar = (
+                    Path(recorder["subject_png_path"]) if recorder is not None and "subject_png_path" in recorder else None
+                )
+                if sidecar is not None:
+                    sidecar.parent.mkdir(parents=True, exist_ok=True)
+                    sidecar.write_bytes(pbuf.getvalue())
+                pbuf.seek(0)
+                c.drawImage(ImageReader(pbuf), dx, dy, width=dw, height=dh, mask="auto")
+                if recorder is not None and sidecar is not None:
+                    recorder["layers"].append(
+                        {
+                            "page": recorder.get("current_page", 1),
+                            "layer_name": "Layer 2 - Couple Photo",
+                            "type": "raster_image",
+                            "file_path": sidecar.name,
+                            "x_mm": round((dx - trim_x0) / mm, 2),
+                            "y_mm": round((trim_y1 - (dy + dh)) / mm, 2),
+                            "width_mm": round(dw / mm, 2),
+                            "height_mm": round(dh / mm, 2),
+                        }
+                    )
+            else:
+                fw, fh = W * 0.48, 0.29 * H
+                fx, fy = X(0.5) - fw / 2.0, Y(0.325)
+                c.saveState()
+                c.setStrokeColor(_cmyk(gold))
+                c.setLineWidth(1.5 * s)
+                c.roundRect(fx - 1.2 * mm * s, fy - 1.2 * mm * s, fw + 2.4 * mm * s, fh + 2.4 * mm * s, 10 * mm * s, stroke=1, fill=0)
+                clip = c.beginPath()
+                clip.roundRect(fx, fy, fw, fh, 9 * mm * s)
+                c.clipPath(clip, stroke=0)
+                rgb = img.convert("RGB")
+                t_r, s_r = fw / max(1.0, fh), rgb.width / max(1, rgb.height)
+                if s_r > t_r:
+                    nw = int(rgb.height * t_r)
+                    rgb = rgb.crop(((rgb.width - nw) // 2, 0, (rgb.width - nw) // 2 + nw, rgb.height))
+                else:
+                    nh = int(rgb.width / t_r)
+                    rgb = rgb.crop((0, max(0, int((rgb.height - nh) * 0.2)), rgb.width, max(0, int((rgb.height - nh) * 0.2)) + nh))
+                pbuf = io.BytesIO()
+                rgb.convert("CMYK").save(pbuf, format="JPEG", quality=92)
+                pbuf.seek(0)
+                c.drawImage(ImageReader(pbuf), fx, fy, width=fw, height=fh)
+                c.restoreState()
+        elif req.use_patrika_elements:
+            gw, gh = W * 0.31, 0.215 * H
+            _draw_patrika_asset(
+                c, "ganesh_gold", X(0.5) - gw / 2.0, Y(0.285), gw, gh,
+                align_x="center", align_y="center",
+            )
+
+        # ---- Layer 3: Grounded Chaughada Drums (with real soft contact shadow!) + Top Garland ----
+        if req.use_patrika_elements:
+            _draw_patrika_asset(
+                c, "marigold_bell_garland", X(0.052), Y(0.0) - 0.285 * H, W * 0.088, 0.285 * H,
+                align_x="center", align_y="top",
+            )
+            _draw_patrika_asset(
+                c, "marigold_bell_garland", X(0.86), Y(0.0) - 0.285 * H, W * 0.088, 0.285 * H,
+                align_x="center", align_y="top", flip_x=True,
+            )
+            # Contact shadows + resting Chaughada/Shehnai flanking the lower dark horizon
+            _draw_contact_shadow(c, X(0.115), Y(0.535), W * 0.095, 0.014 * H, opacity=0.62)
+            _draw_contact_shadow(c, X(0.885), Y(0.535), W * 0.095, 0.014 * H, opacity=0.62)
+            _draw_patrika_asset(
+                c, "chaughada_shehnai", X(0.015), Y(0.535), W * 0.20, 0.115 * H,
+                align_x="center", align_y="bottom",
+            )
+            _draw_patrika_asset(
+                c, "chaughada_shehnai", X(0.785), Y(0.535), W * 0.20, 0.115 * H,
+                align_x="center", align_y="bottom", flip_x=True,
+            )
+
+        # Calm invocation at top arch crown
+        if req.offer_text:
+            text(req.offer_text, X(0.22), Y(0.025), W * 0.56, 0.036 * H, 8.2, 6.2, gold_bright,
+                 strong=True, lead=1.3, role="invocation")
+
+        # ---- Layer 4: Lower Warm Golden-Amber Vignette Parchment (Seamless Raster, Scalloped Crest!) ----
+        lower_h = wave_y - bleed_y0 + 0.02 * H
+        lp_w, lp_h = 900, max(240, int(round(900 * lower_h / max(1.0, bleed_w))))
+        yy_l = np.linspace(0.0, 1.0, lp_h, dtype=np.float32)[:, None]
+        xx_l = np.linspace(0.0, 1.0, lp_w, dtype=np.float32)[None, :]
+        # Warm festive radial amber glow hugging outer left/right/bottom edges -> crisp warm cream center!
+        dist_edge = np.clip(
+            np.sqrt(((xx_l - 0.5) / 0.56) ** 2 + ((yy_l - 0.42) / 0.72) ** 2),
+            0.0, 1.35,
+        )
+        t_v = np.clip((dist_edge - 0.38) / 0.90, 0.0, 1.0) ** 1.35
+        cream_rgb = np.array([255.0, 249.0, 232.0], dtype=np.float32)[None, None, :]
+        amber_rgb = np.array([232.0, 186.0, 96.0], dtype=np.float32)[None, None, :]
+        lp_rgb = cream_rgb * (1.0 - t_v[:, :, None]) + amber_rgb * t_v[:, :, None]
+        lp_cmyk = Image.fromarray(np.clip(lp_rgb, 0, 255).astype(np.uint8), mode="RGB").convert("CMYK")
+        lp_buf = io.BytesIO()
+        lp_cmyk.save(lp_buf, format="JPEG", quality=92)
+        lp_buf.seek(0)
+
+        c.saveState()
+        scallop_w = bleed_w / 16.0
+        crest_h = 0.011 * H
+        p_clip = c.beginPath()
+        p_clip.moveTo(bleed_x0, bleed_y0)
+        p_clip.lineTo(bleed_x0 + bleed_w, bleed_y0)
+        p_clip.lineTo(bleed_x0 + bleed_w, wave_y)
+        for i in range(16):
+            xe = bleed_x0 + bleed_w - (i + 1) * scallop_w
+            xm = xe + scallop_w * 0.5
+            p_clip.curveTo(xm + scallop_w * 0.25, wave_y + crest_h, xm - scallop_w * 0.25, wave_y + crest_h, xe, wave_y)
+        p_clip.close()
+        c.clipPath(p_clip, stroke=0)
+        c.drawImage(ImageReader(lp_buf), bleed_x0, bleed_y0, width=bleed_w, height=lower_h)
+        c.restoreState()
+
+        # Thin crisp antique-gold line along the scalloped crest
+        c.saveState()
+        c.setStrokeColor(_cmyk(gold))
+        c.setLineWidth(1.5 * s)
+        p_edge = c.beginPath()
+        p_edge.moveTo(bleed_x0 + bleed_w, wave_y)
+        for i in range(16):
+            xe = bleed_x0 + bleed_w - (i + 1) * scallop_w
+            xm = xe + scallop_w * 0.5
+            p_edge.curveTo(xm + scallop_w * 0.25, wave_y + crest_h, xm - scallop_w * 0.25, wave_y + crest_h, xe, wave_y)
+        c.drawPath(p_edge, stroke=1, fill=0)
+        c.restoreState()
+
+        # ---- Layer 5: Tight Stacked 3D Metallic Gold Names + Family Lockup ----
+        bride = (req.bride_prefix, req.bride_name or "", req.bride_details or "")
+        groom = (req.groom_prefix, req.groom_name or "", req.groom_details or "")
+        row1, row2 = (bride, groom) if req.name_order == "bride_first" else (groom, bride)
+
+        def tight_gold_row(y_frac: float, prefix: str, name: str, details: str) -> None:
+            yt = Y(y_frac)
+            text(prefix, X(0.14), yt, W * 0.34, 0.022 * H, 8.6, 6.6, gold_bright, strong=True, align="right", role="name_prefix")
+            if name:
+                drew = _draw_gold_word(c, name, X(0.08), yt - 0.015 * H, W * 0.40, 0.072 * H, align_x="right", font_pt=66.0)
+                if not drew:
+                    text(name, X(0.08), yt - 0.015 * H, W * 0.40, 0.068 * H, 34.0, 16.0, gold_bright, bold=True, align="right", role="couple_name")
+            if details:
+                text(details, X(0.505), yt - 0.022 * H, W * 0.36, 0.060 * H, 7.2, 5.8, cream, strong=True,
+                     align="left", lead=1.38, role="family_details")
+
+        tight_gold_row(0.305, *row1)
+        tight_gold_row(0.398, *row2)
+
+        # ---- Layer 6: Monumental 3D Metallic Gold 'शुभविवाह' Straddling the Crest ----
+        text(req.badge_top_text or "यांचा", X(0.55), Y(0.495), W * 0.24, 0.022 * H, 10.5, 7.2, cream,
+             strong=True, role="badge_top")
+        drew_h = _draw_gold_word(
+            c, req.headline, X(0.10), Y(0.508), W * 0.80, 0.118 * H,
+            align_x="center", font_pt=92.0, glow_rgb=(128, 16, 16),
+        )
+        if not drew_h:
+            text(req.headline, X(0.10), Y(0.515), W * 0.80, 0.10 * H, 44.0, 20.0, gold_bright, bold=True, role="headline")
+        if req.subheadline:
+            rw, rh = W * 0.24, 0.029 * H
+            rx0, r_top = X(0.5) - rw / 2.0, Y(0.618)
+            c.saveState()
+            c.setFillColor(_cmyk(maroon_bright))
+            c.setStrokeColor(_cmyk(gold))
+            c.setLineWidth(0.8 * s)
+            c.roundRect(rx0, r_top - rh, rw, rh, rh / 2.0, stroke=1, fill=1)
+            c.restoreState()
+            text(req.subheadline, rx0, r_top - rh * 0.10, rw, rh * 0.86, 11.0, 7.2, white, bold=True,
+                 lead=1.05, role="subheadline")
+
+        # ---- Layer 7: Compact High-Energy Lower Panel (Bold Crimson Titles + Horizontal Venue Lockup!) ----
+        cur = Y(0.662)
+        if req.muhurta_text:
+            cur = text(req.muhurta_text, X(0.08), cur, W * 0.84, 0.052 * H, 12.8, 8.6, kumkum,
+                       strong=True, lead=1.32, role="muhurta")
+            cur -= 0.004 * H
+        if req.body_text:
+            cur = text(req.body_text, X(0.14), cur, W * 0.72, 0.036 * H, 8.0, 6.2, ink_k,
+                       lead=1.36, role="body_text")
+
+        # Grounded Tutari players tightly flanking the bold horizontal venue/host block
+        if req.use_patrika_elements:
+            _draw_contact_shadow(c, X(0.10), Y(0.915), W * 0.055, 0.011 * H, opacity=0.32)
+            _draw_contact_shadow(c, X(0.90), Y(0.915), W * 0.055, 0.011 * H, opacity=0.32)
+            _draw_patrika_asset(
+                c, "tutari_player", X(0.025), Y(0.915), W * 0.15, 0.185 * H,
+                align_x="center", align_y="bottom",
+            )
+            _draw_patrika_asset(
+                c, "tutari_player", X(0.825), Y(0.915), W * 0.15, 0.185 * H,
+                align_x="center", align_y="bottom", flip_x=True,
+            )
+
+        sections = list(req.patrika_sections or [])
+        if not sections and req.contact_info:
+            sections = [PatrikaSection(label="संपर्क", text=req.contact_info)]
+        if sections:
+            z_top = cur - 0.012 * H
+            z_bot = Y(0.945)
+            slot = max(14.0, (z_top - z_bot) / len(sections))
+            for idx, sec in enumerate(sections):
+                s_top = z_top - idx * slot
+                rh = 13.5 * s
+                rw = max(W * 0.22, min(W * 0.36, len(sec.label) * 6.0 * s + 16.0 * s))
+                rx0 = X(0.5) - rw / 2.0
+                c.saveState()
+                c.setFillColor(_cmyk(maroon_bright))
+                c.roundRect(rx0, s_top - rh, rw, rh, rh / 2.0, stroke=0, fill=1)
+                c.setStrokeColor(_cmyk(kumkum))
+                c.setLineWidth(0.9 * s)
+                for sgn in (-1, 1):
+                    ex = rx0 if sgn < 0 else rx0 + rw
+                    c.line(ex + sgn * 3.0 * mm * s, s_top - rh * 0.5, ex + sgn * 12.0 * mm * s, s_top - rh * 0.5)
+                    c.circle(ex + sgn * 14.0 * mm * s, s_top - rh * 0.5, 0.8 * mm * s, stroke=1, fill=0)
+                c.restoreState()
+                text(sec.label, rx0, s_top - rh * 0.14, rw, rh * 0.88, 8.6, 6.6, white, bold=True,
+                     lead=1.05, role="section_label")
+                yy = s_top - rh - 0.008 * H
+                # Horizontal Venue | Address lockup for first section when both title & text exist!
+                if idx == 0 and sec.title and sec.text:
+                    text(sec.title, X(0.18), yy, W * 0.34, slot * 0.50, 20.5, 11.0, kumkum,
+                         bold=True, align="right", lead=1.1, role="section_title")
+                    text(sec.text, X(0.54), yy - 0.006 * H, W * 0.29, slot * 0.50, 8.8, 6.6, ink_k,
+                         strong=True, align="left", lead=1.38, role="section_text")
+                else:
+                    if sec.title:
+                        yy = text(sec.title, X(0.18), yy, W * 0.64, slot * 0.44, 19.5, 10.5, kumkum,
+                                  bold=True, lead=1.18, role="section_title")
+                    if sec.text:
+                        rem = max(10.0, yy - (s_top - slot) - 0.006 * H)
+                        text(sec.text, X(0.18), yy - 0.011 * H, W * 0.64, rem, 9.0, 6.6, ink_k,
+                             strong=True, lead=1.38, role="section_text")
+
+    def _render_wedding_photo_patrika(
+        self,
+        c: Canvas,
+        used_fonts: set[Path],
+        req: DesignRequest,
+        bg_cmyk: list[float],
+        primary_cmyk: list[float],
+        trim_x0: float,
+        trim_y0: float,
+        trim_w: float,
+        trim_h: float,
+        bleed_x0: float,
+        bleed_y0: float,
+        bleed_w: float,
+        bleed_h: float,
+        has_bg_image: bool,
+    ) -> None:
+        """Traditional Marathi photo patrika with theme presets (haldi_watercolor / peach_classic / royal_maroon / cinematic_mandap)."""
+        if req.patrika_theme == "cinematic_mandap":
+            self._render_cinematic_mandap_patrika(
+                c=c, used_fonts=used_fonts, req=req, bg_cmyk=bg_cmyk, primary_cmyk=primary_cmyk,
+                trim_x0=trim_x0, trim_y0=trim_y0, trim_w=trim_w, trim_h=trim_h,
+                bleed_x0=bleed_x0, bleed_y0=bleed_y0, bleed_w=bleed_w, bleed_h=bleed_h,
+                has_bg_image=has_bg_image,
+            )
+            return
+        import random
+
+        W, H = trim_w, trim_h
+        s = H / (203.2 * mm)  # typography scale relative to the 6x8 patrika
+        top = trim_y0 + H
+        bleed_top = bleed_y0 + bleed_h
+
+        def Y(frac: float) -> float:
+            """Convert a distance from the trim TOP (fraction of height) into a PDF y coordinate."""
+            return top - frac * H
+
+        def X(frac: float) -> float:
+            return trim_x0 + frac * W
+
+        # ------------------------------------------------------------------
+        # Theme presets (CMYK 0-100). Every colour used for copy smaller than 18pt is chosen bright enough
+        # (perceived brightness > 0.35) to survive the plugin's "dark small text -> K:100" rule, or is K:100.
+        # ------------------------------------------------------------------
+        user_primary = list(primary_cmyk)
+        themes: dict[str, dict[str, Any]] = {
+            "haldi_watercolor": {
+                "paper": [0.0, 1.5, 6.0, 0.0],
+                "wash": ([0.0, 2.5, 14.0, 0.0], [0.0, 5.0, 26.0, 0.0], [0.0, 8.0, 38.0, 0.0]),
+                "frame": "panel", "label": "gold_pill", "badge": "cloud", "pennants": True,
+                "maroon": user_primary, "name": [0.0, 100.0, 100.0, 8.0], "name_small": [0.0, 88.0, 95.0, 0.0],
+                "details": [0.0, 0.0, 0.0, 100.0], "note": [0.0, 0.0, 0.0, 100.0],
+                "title": [0.0, 88.0, 95.0, 0.0], "body": [0.0, 0.0, 0.0, 100.0],
+                "accent_small": [0.0, 88.0, 95.0, 0.0], "headline": [0.0, 14.0, 62.0, 0.0],
+            },
+            "peach_classic": {
+                "paper": [0.0, 13.0, 19.0, 0.0],
+                "wash": ([0.0, 17.0, 24.0, 0.0], [0.0, 21.0, 29.0, 0.0], [0.0, 25.0, 33.0, 0.0]),
+                "inner": [0.0, 2.0, 7.0, 0.0],
+                "frame": "arch", "label": "maroon_ribbon", "badge": "text", "pennants": False,
+                "maroon": [12.0, 100.0, 55.0, 30.0], "name": [5.0, 100.0, 45.0, 12.0],
+                "name_small": [80.0, 15.0, 90.0, 30.0],
+                "details": [80.0, 15.0, 90.0, 30.0], "note": [80.0, 15.0, 90.0, 30.0],
+                "title": [80.0, 15.0, 90.0, 30.0], "body": [80.0, 15.0, 90.0, 30.0],
+                "accent_small": [0.0, 95.0, 40.0, 0.0], "headline": [5.0, 100.0, 45.0, 12.0],
+            },
+            "royal_maroon": {
+                "paper": [0.0, 3.0, 10.0, 0.0],
+                "band": [22.0, 96.0, 82.0, 42.0],
+                "frame": "scallop", "label": "maroon_ribbon", "badge": "text", "pennants": False,
+                "maroon": [18.0, 96.0, 85.0, 30.0], "name": [0.0, 3.0, 10.0, 0.0],
+                "name_small": [0.0, 3.0, 10.0, 0.0],
+                "details": [0.0, 3.0, 10.0, 0.0], "note": [0.0, 0.0, 0.0, 100.0],
+                "title": [0.0, 85.0, 90.0, 5.0], "body": [0.0, 0.0, 0.0, 100.0],
+                "accent_small": [0.0, 85.0, 90.0, 5.0], "headline": [0.0, 95.0, 70.0, 5.0],
+            },
+        }
+        th = themes.get(req.patrika_theme, themes["haldi_watercolor"])
+        frame = req.frame_style or th["frame"]
+        label_style = req.label_style or th["label"]
+        maroon = th["maroon"]
+        gold = [5.0, 32.0, 92.0, 6.0]
+        gold_light = [0.0, 14.0, 62.0, 0.0]
+        gold_deep = [10.0, 45.0, 100.0, 15.0]
+        saffron = [0.0, 30.0, 92.0, 0.0]
+        white = [0.0, 0.0, 0.0, 0.0]
+
+        def text(
+            txt: str,
+            x: float,
+            y_top: float,
+            w: float,
+            max_h: float,
+            size: float,
+            min_size: float,
+            color: Sequence[float],
+            *,
+            bold: bool = False,
+            lead: float = 1.25,
+            align: str = "center",
+            strong: bool = False,
+            role: str = "text",
+        ) -> float:
+            """Draw an editable text block; strong=True renders bold Devanagari in Mukta-Bold (not YatraOne)."""
+            token = _ACTIVE_FONT_PAIRING.set(("clean", req.template_name)) if strong else None
+            try:
+                bottom, _, _ = self._draw_text_block(
+                    c, used_fonts, txt,
+                    x=x, y_top=y_top, max_width=w, max_height=max_h,
+                    base_font_size=size * s, min_font_size=min_size * s,
+                    leading_ratio=lead, bold=bold or strong, align=align,
+                    color_cmyk=color, role=role,
+                )
+            finally:
+                if token is not None:
+                    _ACTIVE_FONT_PAIRING.reset(token)
+            return bottom
+
+        def flourish(cx: float, y: float, half_w: float, color: Sequence[float]) -> None:
+            """Centred ornamental divider: rules, diamond and small scroll circles."""
+            c.saveState()
+            c.setStrokeColor(_cmyk(color))
+            c.setFillColor(_cmyk(color))
+            c.setLineWidth(0.8 * s)
+            gap = 3.2 * mm * s
+            c.line(cx - half_w, y, cx - gap, y)
+            c.line(cx + gap, y, cx + half_w, y)
+            for sgn in (-1, 1):
+                c.circle(cx + sgn * (gap + 1.4 * mm * s), y, 0.9 * mm * s, stroke=1, fill=0)
+                c.circle(cx + sgn * half_w, y, 0.55 * mm * s, stroke=0, fill=1)
+            d = 1.5 * mm * s
+            p = c.beginPath()
+            p.moveTo(cx, y + d)
+            p.lineTo(cx + d * 1.5, y)
+            p.lineTo(cx, y - d)
+            p.lineTo(cx - d * 1.5, y)
+            p.close()
+            c.drawPath(p, stroke=0, fill=1)
+            c.restoreState()
+
+        rng = random.Random(1108)
+
+        def wash_band(tint: Sequence[float], depth: float, rmin: float, rmax: float, step: float,
+                      y_from: float = -0.02, y_to: float = 1.02, top_band: bool = True) -> None:
+            """Overlapping circles hugging the edges read as a continuous soft watercolour cloud."""
+            c.setFillColor(_cmyk(tint))
+            t = y_from
+            while t < y_to:
+                for edge, sign in ((0.0, 1.0), (1.0, -1.0)):
+                    cx = X(edge + sign * rng.uniform(-0.03, depth))
+                    c.circle(cx, Y(t + rng.uniform(-0.01, 0.01)), rng.uniform(rmin, rmax) * W, stroke=0, fill=1)
+                t += step * rng.uniform(0.7, 1.2)
+            if top_band:
+                t = -0.02
+                while t < 1.02:
+                    c.circle(X(t), Y(rng.uniform(-0.04, depth * 0.55)), rng.uniform(rmin, rmax) * W, stroke=0, fill=1)
+                    t += step * rng.uniform(0.7, 1.2)
+
+        # ------------------------------------------------------------------
+        # Layer 1b: paper, wash and frame
+        # ------------------------------------------------------------------
+        c.saveState()
+        if not has_bg_image:
+            c.setFillColor(_cmyk(th["paper"]))
+            c.rect(bleed_x0, bleed_y0, bleed_w, bleed_h, stroke=0, fill=1)
+            if "wash" in th:
+                w1, w2, w3 = th["wash"]
+                wash_band(w1, 0.07, 0.07, 0.12, 0.045)
+                wash_band(w2, 0.02, 0.04, 0.075, 0.05)
+                wash_band(w3, -0.01, 0.025, 0.045, 0.07)
+
+        if frame == "panel":
+            c.setFillColor(_cmyk(white))
+            c.roundRect(X(0.08), Y(0.355), W * 0.84, Y(0.125) - Y(0.355), 6.0 * mm * s, stroke=0, fill=1)
+        elif frame == "arch":
+            inner = th.get("inner", [0.0, 2.0, 7.0, 0.0])
+            ax0, ax1 = X(0.055), X(0.945)
+            a_bot = Y(0.952)
+
+            def arch_path(inset: float) -> Any:
+                x0, x1 = ax0 + inset, ax1 - inset
+                cx = (x0 + x1) / 2.0
+                shoulder = Y(0.165) - inset * 0.3
+                p = c.beginPath()
+                p.moveTo(x0, a_bot + inset)
+                p.lineTo(x0, shoulder)
+                # three cusped lobes each side rising to a pointed (ogee) crown
+                lobes = [(0.10, 0.125), (0.23, 0.085), (0.36, 0.05)]
+                prev_x, prev_y = x0, shoulder
+                for fx, fy in lobes:
+                    nx = x0 + (x1 - x0) * fx
+                    ny = Y(fy) - inset * 0.6
+                    p.curveTo(prev_x, prev_y + (ny - prev_y) * 0.9, nx - (nx - prev_x) * 0.55, ny, nx, ny)
+                    prev_x, prev_y = nx, ny
+                crown_y = Y(0.022) - inset
+                p.curveTo(prev_x + (cx - prev_x) * 0.55, prev_y, cx - (cx - prev_x) * 0.15, crown_y - 1.0, cx, crown_y)
+                mirrored = [(1.0 - fx, fy) for fx, fy in reversed(lobes)]
+                prev_x, prev_y = cx, crown_y
+                for i, (fx, fy) in enumerate(mirrored):
+                    nx = x0 + (x1 - x0) * fx
+                    ny = Y(fy) - inset * 0.6
+                    if i == 0:
+                        p.curveTo(cx + (nx - cx) * 0.15, crown_y - 1.0, nx - (nx - cx) * 0.55, ny, nx, ny)
+                    else:
+                        p.curveTo(prev_x + (nx - prev_x) * 0.55, ny, nx, ny + (prev_y - ny) * 0.9, nx, ny)
+                    prev_x, prev_y = nx, ny
+                p.curveTo(x1, prev_y, x1, shoulder + (prev_y - shoulder) * 0.1, x1, shoulder)
+                p.lineTo(x1, a_bot + inset)
+                p.close()
+                return p
+
+            c.setFillColor(_cmyk(gold))
+            c.drawPath(arch_path(-1.6 * s), stroke=0, fill=1)
+            c.setFillColor(_cmyk(inner))
+            c.drawPath(arch_path(0.0), stroke=0, fill=1)
+            c.setStrokeColor(_cmyk(gold_light))
+            c.setLineWidth(0.6 * s)
+            c.drawPath(arch_path(2.2 * mm * s), stroke=1, fill=0)
+            # ornamental bottom border strip (maroon band with gold diamonds) across the full bleed
+            band_top = Y(0.968)
+            c.setFillColor(_cmyk(maroon))
+            c.rect(bleed_x0, bleed_y0, bleed_w, band_top - bleed_y0, stroke=0, fill=1)
+            c.setStrokeColor(_cmyk(gold))
+            c.setLineWidth(0.9 * s)
+            c.line(bleed_x0, band_top - 0.8 * s, bleed_x0 + bleed_w, band_top - 0.8 * s)
+            c.setFillColor(_cmyk(gold))
+            mid_y = (band_top + bleed_y0) / 2.0 + 0.6 * mm
+            step = 6.0 * mm * s
+            xx = bleed_x0 + step / 2.0
+            while xx < bleed_x0 + bleed_w:
+                d = 1.5 * mm * s
+                p = c.beginPath()
+                p.moveTo(xx, mid_y + d)
+                p.lineTo(xx + d, mid_y)
+                p.lineTo(xx, mid_y - d)
+                p.lineTo(xx - d, mid_y)
+                p.close()
+                c.drawPath(p, stroke=0, fill=1)
+                xx += step
+        elif frame == "scallop":
+            band = th.get("band", maroon)
+            edge_y = Y(0.395)
+            c.setFillColor(_cmyk(band))
+            c.rect(bleed_x0, edge_y - 0.06 * H, bleed_w, bleed_top - (edge_y - 0.06 * H), stroke=0, fill=1)
+            # subtle damask-like dots on the band
+            c.setFillColor(_cmyk(_blend_cmyk(band, [0.0, 60.0, 60.0, 20.0], 0.35)))
+            yy = Y(0.02)
+            row = 0
+            while yy > edge_y - 0.04 * H:
+                xx = bleed_x0 + (row % 2) * 4.0 * mm * s
+                while xx < bleed_x0 + bleed_w:
+                    c.circle(xx, yy, 0.55 * mm * s, stroke=0, fill=1)
+                    xx += 8.0 * mm * s
+                yy -= 4.0 * mm * s
+                row += 1
+
+            def scallop_path(inset: float) -> Any:
+                lx, rx = X(0.04) + inset, X(0.96) - inset
+                side_y = Y(0.47)
+                p = c.beginPath()
+                p.moveTo(lx, a_bottom + inset)
+                p.lineTo(lx, side_y - inset)
+                # side lobes, then a broad central arch
+                p.curveTo(lx, Y(0.43) - inset, X(0.12), Y(0.42) - inset, X(0.16), Y(0.425) - inset)
+                p.curveTo(X(0.2), Y(0.43) - inset, X(0.22), Y(0.40) - inset, X(0.27), Y(0.395) - inset)
+                p.curveTo(X(0.36), edge_y - 0.02 * H - inset, X(0.42), edge_y - 0.035 * H - inset, X(0.5), edge_y - 0.04 * H - inset)
+                p.curveTo(X(0.58), edge_y - 0.035 * H - inset, X(0.64), edge_y - 0.02 * H - inset, X(0.73), Y(0.395) - inset)
+                p.curveTo(X(0.78), Y(0.40) - inset, X(0.8), Y(0.43) - inset, X(0.84), Y(0.425) - inset)
+                p.curveTo(X(0.88), Y(0.42) - inset, rx, Y(0.43) - inset, rx, side_y - inset)
+                p.lineTo(rx, a_bottom + inset)
+                p.close()
+                return p
+
+            a_bottom = Y(0.97)
+            c.setFillColor(_cmyk(th["paper"]))
+            c.rect(bleed_x0, bleed_y0, bleed_w, Y(0.5) - bleed_y0, stroke=0, fill=1)
+            c.setFillColor(_cmyk(gold))
+            c.drawPath(scallop_path(-1.8 * s), stroke=0, fill=1)
+            c.setFillColor(_cmyk([0.0, 1.5, 6.0, 0.0]))
+            c.drawPath(scallop_path(0.0), stroke=0, fill=1)
+            c.setStrokeColor(_cmyk(gold_light))
+            c.setLineWidth(0.6 * s)
+            c.drawPath(scallop_path(2.0 * mm * s), stroke=1, fill=0)
+            # gold drapes at the top corners with tie-backs and a scalloped valance
+            for sgn in (1, -1):
+                ex = bleed_x0 if sgn > 0 else bleed_x0 + bleed_w
+                p = c.beginPath()
+                p.moveTo(ex, bleed_top)
+                p.lineTo(ex + sgn * W * 0.16, bleed_top)
+                p.curveTo(ex + sgn * W * 0.15, Y(0.12), ex + sgn * W * 0.07, Y(0.25), ex + sgn * W * 0.05, Y(0.33))
+                p.curveTo(ex + sgn * W * 0.06, Y(0.37), ex + sgn * W * 0.03, Y(0.45), ex + sgn * W * 0.015, Y(0.5))
+                p.lineTo(ex, Y(0.5))
+                p.close()
+                c.setFillColor(_cmyk(saffron))
+                c.drawPath(p, stroke=0, fill=1)
+                c.setStrokeColor(_cmyk(gold_deep))
+                c.setLineWidth(0.7 * s)
+                for k in range(1, 5):
+                    fx = W * 0.16 * k / 5.0
+                    fold = c.beginPath()
+                    fold.moveTo(ex + sgn * fx, bleed_top)
+                    fold.curveTo(ex + sgn * fx * 0.95, Y(0.12), ex + sgn * fx * 0.45, Y(0.25), ex + sgn * fx * 0.3, Y(0.33))
+                    c.drawPath(fold, stroke=1, fill=0)
+                c.setFillColor(_cmyk(gold_deep))
+                c.circle(ex + sgn * W * 0.05, Y(0.335), 1.6 * mm * s, stroke=0, fill=1)
+                c.setStrokeColor(_cmyk(gold_deep))
+                c.setLineWidth(0.6 * s)
+                for k in range(5):
+                    c.line(ex + sgn * (W * 0.05 + (k - 2) * 0.5 * mm), Y(0.34), ex + sgn * (W * 0.05 + (k - 2) * 0.7 * mm), Y(0.37))
+            c.setFillColor(_cmyk(saffron))
+            c.rect(bleed_x0, Y(0.012), bleed_w, bleed_top - Y(0.012), stroke=0, fill=1)
+            r = 0.012 * H
+            xx = bleed_x0
+            while xx < bleed_x0 + bleed_w + r:
+                c.circle(xx + r, Y(0.012), r, stroke=0, fill=1)
+                xx += 2 * r
+        c.restoreState()
+
+        # ---- Hanging pennants (haldi theme) ----
+        def pennant(x0: float, pw: float, bottom_frac: float, label: str, size: float, lead: float) -> None:
+            y_b = Y(bottom_frac)
+            notch = 0.022 * H
+            c.saveState()
+            c.setFillColor(_cmyk(saffron))
+            p = c.beginPath()
+            p.moveTo(x0, bleed_top)
+            p.lineTo(x0 + pw, bleed_top)
+            p.lineTo(x0 + pw, y_b)
+            p.lineTo(x0 + pw / 2.0, y_b - notch)
+            p.lineTo(x0, y_b)
+            p.close()
+            c.drawPath(p, stroke=0, fill=1)
+            c.setStrokeColor(_cmyk(maroon))
+            c.setLineWidth(1.6 * s)
+            hem = c.beginPath()
+            hem.moveTo(x0, y_b + 1.2 * mm * s)
+            hem.lineTo(x0 + pw / 2.0, y_b - notch + 1.2 * mm * s)
+            hem.lineTo(x0 + pw, y_b + 1.2 * mm * s)
+            c.drawPath(hem, stroke=1, fill=0)
+            c.setLineWidth(0.7 * s)
+            steps = 13
+            for i in range(steps + 1):
+                fx = x0 + pw * i / steps
+                fy = y_b - notch * (1.0 - abs(2.0 * i / steps - 1.0))
+                c.line(fx, fy, fx, fy - 3.2 * mm * s)
+            c.restoreState()
+            inner_top = top - 0.018 * H
+            text(label, x0 + pw * 0.08, inner_top, pw * 0.84, (inner_top - y_b), size, 6.0, maroon,
+                 bold=True, lead=lead, role="pennant")
+
+        if th["pennants"]:
+            pennant(X(0.045), W * 0.165, 0.105, req.corner_left_text, 13.0, 1.12)
+            if req.corner_quote:
+                pennant(X(0.79), W * 0.17, 0.115, req.corner_quote, 7.0, 1.35)
+
+        # ---- Hanging marigold garlands (bundled transparent PNGs) ----
+        if req.use_patrika_elements:
+            if frame == "panel":
+                gh = 0.145 * H
+                gw = W * 0.064
+                _draw_patrika_asset(
+                    c, "marigold_bell_garland", X(0.216), Y(0.002) - gh, gw, gh,
+                    align_x="center", align_y="top",
+                )
+                if req.corner_quote:
+                    _draw_patrika_asset(
+                        c, "marigold_bell_garland", X(0.715), Y(0.002) - gh, gw, gh,
+                        align_x="center", align_y="top", flip_x=True,
+                    )
+                else:
+                    _draw_patrika_asset(
+                        c, "marigold_bell_garland", X(0.875), Y(0.002) - (0.18 * H), W * 0.074, 0.18 * H,
+                        align_x="center", align_y="top", flip_x=True,
+                    )
+            elif frame == "arch":
+                gh = 0.125 * H
+                gw = W * 0.064
+                _draw_patrika_asset(
+                    c, "marigold_bell_garland", X(0.095), Y(0.068) - gh, gw, gh,
+                    align_x="center", align_y="top",
+                )
+                _draw_patrika_asset(
+                    c, "marigold_bell_garland", X(0.841), Y(0.068) - gh, gw, gh,
+                    align_x="center", align_y="top", flip_x=True,
+                )
+            elif frame == "scallop":
+                gh = 0.215 * H
+                gw = W * 0.068
+                _draw_patrika_asset(
+                    c, "marigold_bell_garland", X(0.075), Y(0.012) - gh, gw, gh,
+                    align_x="center", align_y="top",
+                )
+                _draw_patrika_asset(
+                    c, "marigold_bell_garland", X(0.857), Y(0.012) - gh, gw, gh,
+                    align_x="center", align_y="top", flip_x=True,
+                )
+
+        # ------------------------------------------------------------------
+        # Header: invocation + artwork, then the two name columns
+        # ------------------------------------------------------------------
+        anchors = {
+            "panel": {"inv": 0.018, "inv_w": 0.5, "art": (0.07, 0.19), "prefix": 0.172, "swastik": 0.222,
+                      "floor": 0.345, "badge": 0.375},
+            "arch": {"inv": 0.135, "inv_w": 0.5, "art": (0.035, 0.128), "prefix": 0.2, "swastik": 0.255,
+                     "floor": 0.36, "badge": 0.375},
+            "scallop": {"inv": 0.03, "inv_w": 0.46, "art": (0.105, 0.2), "prefix": 0.105, "swastik": 0.205,
+                        "floor": 0.32, "badge": 0.455},
+        }
+        an = anchors[frame]
+        inv_color = th["accent_small"] if frame != "scallop" else th["name_small"]
+
+        if req.offer_text:
+            text(req.offer_text, X(0.5 - an["inv_w"] / 2.0), Y(an["inv"]), W * an["inv_w"], 0.07 * H, 9.5, 7.0,
+                 inv_color, strong=True, lead=1.45, role="invocation")
+            if frame == "arch":
+                flourish(X(0.5), Y(an["inv"] + 0.06), W * 0.2, gold)
+
+        art_top, art_bot = Y(an["art"][0]), Y(an["art"][1])
+        if req.header_art_path:
+            art, _ = self._load_rgba_asset(req.header_art_path)
+            bw, bh = W * 0.2, art_top - art_bot
+            aspect = art.width / max(1, art.height)
+            dw, dh = (bh * aspect, bh) if bh * aspect <= bw else (bw, bw / aspect)
+            buf = io.BytesIO()
+            art.save(buf, format="PNG")
+            buf.seek(0)
+            c.drawImage(ImageReader(buf), X(0.5) - dw / 2.0, art_bot, width=dw, height=dh, mask="auto")
+        elif req.use_patrika_elements and frame != "scallop":
+            bw, bh = W * 0.19, (art_top - art_bot) * 0.96
+            _draw_patrika_asset(
+                c, "ganesh_gold", X(0.5) - bw / 2.0, art_bot + 0.008 * H, bw, bh,
+                align_x="center", align_y="center",
+            )
+        elif req.use_patrika_elements and frame == "scallop":
+            bw, bh = W * 0.145, 0.092 * H
+            _draw_patrika_asset(
+                c, "ganesh_gold", X(0.5) - bw / 2.0, Y(0.182), bw, bh,
+                align_x="center", align_y="center",
+            )
+        elif frame != "scallop":
+            r = 0.045 * H if frame == "panel" else 0.038 * H
+            cx, cy = X(0.5), (art_top + art_bot) / 2.0
+            c.saveState()
+            c.setFillColor(_cmyk(gold_light))
+            c.setStrokeColor(_cmyk(gold))
+            c.setLineWidth(1.4 * s)
+            c.circle(cx, cy, r, stroke=1, fill=1)
+            c.setLineWidth(0.6 * s)
+            c.circle(cx, cy, r * 0.84, stroke=1, fill=0)
+            c.restoreState()
+            text("श्री", cx - r, cy + r * 0.62, 2 * r, r * 1.3, 26.0, 14.0, maroon, bold=True, role="medallion")
+
+        def name_column(cx_frac: float, prefix: str, name: Optional[str], details: Optional[str]) -> float:
+            col_w = W * 0.38
+            x0 = X(cx_frac) - col_w / 2.0
+            y = text(prefix, x0, Y(an["prefix"]), col_w, 0.03 * H, 10.5, 8.0, th["name_small"], strong=True,
+                     role="name_prefix")
+            if name:
+                y = text(name, x0, y + 0.004 * H, col_w, 0.075 * H, 40.0, 18.0, th["name"], bold=True,
+                         lead=1.05, role="couple_name")
+            if details:
+                y = text(details, x0, y - 0.006 * H, col_w, max(12.0, y - Y(an["floor"])),
+                         8.6, 6.5, th["details"], strong=True, lead=1.5, role="family_details")
+            return y
+
+        bride = (req.bride_prefix, req.bride_name, req.bride_details)
+        groom = (req.groom_prefix, req.groom_name, req.groom_details)
+        left, right = (bride, groom) if req.name_order == "bride_first" else (groom, bride)
+        name_column(0.28, *left)
+        name_column(0.72, *right)
+
+        # Swastik between the names
+        sw_cx, sw_cy, sw = X(0.5), Y(an["swastik"]), 3.8 * mm * s
+        sw_color = gold_light if frame == "scallop" else maroon
+        c.saveState()
+        c.setStrokeColor(_cmyk(sw_color))
+        c.setFillColor(_cmyk(sw_color))
+        c.setLineWidth(2.4 * s)
+        c.setLineCap(1)
+        for (x1, y1, x2, y2) in (
+            (0, -sw, 0, sw), (-sw, 0, sw, 0),
+            (0, sw, sw, sw), (sw, 0, sw, -sw), (0, -sw, -sw, -sw), (-sw, 0, -sw, sw),
+        ):
+            c.line(sw_cx + x1, sw_cy + y1, sw_cx + x2, sw_cy + y2)
+        for dx, dy in ((-0.5, 0.5), (0.5, 0.5), (0.5, -0.5), (-0.5, -0.5)):
+            c.circle(sw_cx + dx * sw, sw_cy + dy * sw, 1.3 * s, stroke=0, fill=1)
+        c.restoreState()
+        if frame == "scallop":
+            for side in (0.28, 0.72):
+                flourish(X(side), Y(an["floor"] + 0.012), W * 0.15, gold_light)
+
+        # ------------------------------------------------------------------
+        # Badge: 'cloud' (maroon scalloped plaque) or 'text' (large lettering)
+        # ------------------------------------------------------------------
+        b_top = Y(an["badge"])
+        if th["badge"] == "cloud":
+            bx0, bw = X(0.24), W * 0.52
+            bh = 0.12 * H
+            b_bot = b_top - bh
+
+            def cloud(expand: float) -> None:
+                c.roundRect(bx0 - expand, b_bot - expand, bw + 2 * expand, bh + 2 * expand, bh * 0.28 + expand,
+                            stroke=0, fill=1)
+                for fx, fr in ((0.32, 0.20), (0.5, 0.26), (0.68, 0.20)):
+                    c.circle(bx0 + bw * fx, b_top - bh * 0.06, bh * fr + expand, stroke=0, fill=1)
+                for fy in (0.32, 0.68):
+                    c.circle(bx0 + bh * 0.05, b_bot + bh * fy, bh * 0.2 + expand, stroke=0, fill=1)
+                    c.circle(bx0 + bw - bh * 0.05, b_bot + bh * fy, bh * 0.2 + expand, stroke=0, fill=1)
+
+            c.saveState()
+            c.setFillColor(_cmyk(gold))
+            cloud(1.8 * s)
+            c.setFillColor(_cmyk(maroon))
+            cloud(0.0)
+            if not req.use_patrika_elements:
+                c.setStrokeColor(_cmyk(gold))
+                c.setLineWidth(1.0 * s)
+                for side in (-1, 1):
+                    ox = X(0.5) + side * (bw / 2.0 + bh * 0.3)
+                    oy = b_bot + bh * 0.5
+                    for k, rr in enumerate((0.16, 0.11, 0.07)):
+                        c.circle(ox + side * k * bh * 0.16, oy + (k - 1) * bh * 0.12, bh * rr * 0.5, stroke=1, fill=0)
+                    c.line(ox - side * bh * 0.05, oy, ox + side * bh * 0.55, oy)
+            c.restoreState()
+            if req.use_patrika_elements:
+                dw_ch, dh_ch = W * 0.175, bh * 0.88
+                _draw_patrika_asset(
+                    c, "chaughada_shehnai", X(0.035), b_bot + bh * 0.08, dw_ch, dh_ch,
+                    align_x="center", align_y="center",
+                )
+                _draw_patrika_asset(
+                    c, "chaughada_shehnai", X(0.79), b_bot + bh * 0.08, dw_ch, dh_ch,
+                    align_x="center", align_y="center", flip_x=True,
+                )
+
+            y = text(req.badge_top_text, bx0, b_top + bh * 0.02, bw, bh * 0.25, 13.0, 8.0, white, bold=True,
+                     role="badge_top")
+            text(req.headline, bx0 + bw * 0.04, y + bh * 0.04, bw * 0.92, bh * 0.62, 40.0, 16.0, th["headline"],
+                 bold=True, lead=1.05, role="headline")
+            cur = b_bot
+            if req.subheadline:
+                rw, rh = W * 0.34, 0.036 * H
+                rx0, r_top = X(0.5) - rw / 2.0, b_bot + rh * 0.45
+                tail = rh * 0.55
+                c.saveState()
+                c.setFillColor(_cmyk(gold))
+                for sgn in (-1, 1):
+                    ex = rx0 if sgn < 0 else rx0 + rw
+                    p = c.beginPath()
+                    p.moveTo(ex - sgn * tail * 0.2, r_top - rh * 0.25)
+                    p.lineTo(ex + sgn * tail * 1.6, r_top - rh * 0.25)
+                    p.lineTo(ex + sgn * tail * 1.1, r_top - rh * 0.75)
+                    p.lineTo(ex + sgn * tail * 1.6, r_top - rh * 1.25)
+                    p.lineTo(ex - sgn * tail * 0.2, r_top - rh * 1.25)
+                    p.close()
+                    c.drawPath(p, stroke=0, fill=1)
+                c.setFillColor(_cmyk(gold_light))
+                c.setStrokeColor(_cmyk(gold))
+                c.setLineWidth(0.9 * s)
+                c.roundRect(rx0, r_top - rh, rw, rh, rh * 0.18, stroke=1, fill=1)
+                c.restoreState()
+                text(req.subheadline, rx0, r_top - rh * 0.06, rw, rh * 0.95, 15.0, 8.0, maroon, bold=True,
+                     lead=1.05, role="subheadline")
+                cur = r_top - rh * 1.25
+        else:
+            y = text(req.badge_top_text, X(0.25), b_top, W * 0.5, 0.035 * H, 15.0, 9.0, th["accent_small"],
+                     bold=True, role="badge_top")
+            y = text(req.headline, X(0.12), y - 0.006 * H, W * 0.76, 0.1 * H, 54.0, 22.0, th["headline"],
+                     bold=True, lead=1.0, role="headline")
+            if req.subheadline:
+                y = text(req.subheadline, X(0.3), y + 0.01 * H, W * 0.4, 0.04 * H, 18.0, 10.0, th["accent_small"],
+                         bold=True, lead=1.0, role="subheadline")
+            # gold flourishes either side of the lettering
+            c.saveState()
+            c.setStrokeColor(_cmyk(gold))
+            c.setLineWidth(1.0 * s)
+            mid_y = (b_top + y) / 2.0
+            for sgn in (-1, 1):
+                ox = X(0.5) + sgn * W * 0.4
+                for k, rr in enumerate((1.6, 1.1, 0.7)):
+                    c.circle(ox - sgn * k * 1.8 * mm * s, mid_y + (k - 1) * 1.4 * mm * s, rr * mm * s, stroke=1, fill=0)
+            c.restoreState()
+            cur = y
+
+        # ---- Prominent muhurta line + ornamental divider ----
+        cur -= 0.012 * H
+        if req.muhurta_text:
+            cur = text(req.muhurta_text, X(0.1), cur, W * 0.8, 0.07 * H, 14.0, 9.0,
+                       th["accent_small"], bold=True, lead=1.3, role="muhurta")
+            cur -= 0.012 * H
+            flourish(X(0.5), cur, W * 0.26, gold)
+            cur -= 0.012 * H
+
+        # ---- Invitation note ----
+        if req.body_text:
+            cur = text(req.body_text, X(0.1), cur, W * 0.8, 0.065 * H, 8.4, 6.5, th["note"], lead=1.5,
+                       role="body_text")
+
+        # ------------------------------------------------------------------
+        # Bottom zone: labelled sections beside the couple photo
+        # ------------------------------------------------------------------
+        zone_top = cur - 0.016 * H
+        zone_bot = Y(0.945) if frame != "arch" else Y(0.935)
+        has_photo = bool(req.subject_photo_path)
+        photo_left = req.photo_position == "left"
+        if has_photo:
+            col_w = W * 0.46
+            col_x = X(0.5) if photo_left else X(0.04)
+        else:
+            col_x, col_w = X(0.15), W * 0.7
+
+        if frame == "panel":
+            c.saveState()
+            c.setStrokeColor(_cmyk(gold))
+            c.setLineWidth(1.4 * s)
+            if not has_photo:
+                c.line(X(0.03), Y(0.968), X(0.97), Y(0.968))
+            elif photo_left:
+                c.line(X(0.38), Y(0.968), X(0.97), Y(0.968))
+            else:
+                c.line(X(0.03), Y(0.968), X(0.62), Y(0.968))
+            c.restoreState()
+
+        # ---- Bottom decorative PNG accents (kept clear of text column & couple photo) ----
+        if req.use_patrika_elements:
+            accent_y = Y(0.966) if frame != "arch" else Y(0.948)
+            if not has_photo:
+                if frame == "panel":
+                    lw, lh = W * 0.16, H * 0.145
+                    _draw_patrika_asset(c, "banana_leaves_left", X(0.0), bleed_y0, lw, lh, align_x="left", align_y="bottom", opacity=0.88)
+                    _draw_patrika_asset(c, "banana_leaves_left", X(1.0) - lw, bleed_y0, lw, lh, align_x="right", align_y="bottom", flip_x=True, opacity=0.88)
+                elif frame == "arch":
+                    lw, lh = W * 0.17, H * 0.14
+                    _draw_patrika_asset(c, "lotus_pink_cluster", X(0.065), accent_y, lw, lh, align_x="left", align_y="bottom", opacity=0.90)
+                    _draw_patrika_asset(c, "lotus_pink_cluster", X(0.935) - lw, accent_y, lw, lh, align_x="right", align_y="bottom", flip_x=True, opacity=0.90)
+                elif frame == "scallop":
+                    tw, th_t = W * 0.125, H * 0.16
+                    _draw_patrika_asset(c, "tutari_player", X(0.06), Y(0.87), tw, th_t, align_x="center", align_y="bottom")
+                    _draw_patrika_asset(c, "tutari_player", X(0.94) - tw, Y(0.87), tw, th_t, align_x="center", align_y="bottom", flip_x=True)
+            else:
+                lw, lh = W * 0.13, H * 0.12
+                if frame == "panel":
+                    if photo_left:
+                        _draw_patrika_asset(c, "banana_leaves_left", X(1.0) - lw, bleed_y0, lw, lh, align_x="right", align_y="bottom", flip_x=True, opacity=0.80)
+                    else:
+                        _draw_patrika_asset(c, "banana_leaves_left", X(0.0), bleed_y0, lw, lh, align_x="left", align_y="bottom", opacity=0.80)
+                elif frame == "arch":
+                    if photo_left:
+                        _draw_patrika_asset(c, "lotus_pink_cluster", X(0.94) - lw, accent_y, lw, lh, align_x="right", align_y="bottom", flip_x=True, opacity=0.82)
+                    else:
+                        _draw_patrika_asset(c, "lotus_pink_cluster", X(0.06), accent_y, lw, lh, align_x="left", align_y="bottom", opacity=0.82)
+                elif frame == "scallop":
+                    pw, ph = W * 0.15, H * 0.16
+                    if photo_left:
+                        _draw_patrika_asset(c, "peacock_lotus", X(0.95) - pw, accent_y, pw, ph, align_x="right", align_y="bottom", flip_x=True, opacity=0.85)
+                    else:
+                        _draw_patrika_asset(c, "peacock_lotus", X(0.05), accent_y, pw, ph, align_x="left", align_y="bottom", opacity=0.85)
+
+        def section_label(label: str, y_top: float) -> float:
+            size = 9.5 * s
+            if label_style == "gold_pill":
+                return self._draw_pill_badge(
+                    c, used_fonts, label,
+                    x=col_x, y_top=y_top, max_width=col_w,
+                    font_size=size, fill_cmyk=gold_light, text_cmyk=th["accent_small"],
+                    align="center", radius=2.6 * mm * s, border_cmyk=gold,
+                )
+            # maroon ribbon: plaque with pointed ends, white lettering and gold scroll ornaments
+            tw = self.font_manager.measure_text(label, size, bold=True)
+            rw = min(col_w * 0.9, tw + 9.0 * mm * s)
+            rh = size * 2.0
+            mid = col_x + col_w / 2.0
+            x0, x1 = mid - rw / 2.0, mid + rw / 2.0
+            yb = y_top - rh
+            point = rh * 0.42
+            c.saveState()
+            c.setFillColor(_cmyk(maroon))
+            c.setStrokeColor(_cmyk(gold))
+            c.setLineWidth(0.8 * s)
+            p = c.beginPath()
+            p.moveTo(x0 + point, y_top)
+            p.lineTo(x1 - point, y_top)
+            p.curveTo(x1 - point * 0.3, y_top, x1, yb + rh * 0.75, x1 + point * 0.15, yb + rh * 0.5)
+            p.curveTo(x1, yb + rh * 0.25, x1 - point * 0.3, yb, x1 - point, yb)
+            p.lineTo(x0 + point, yb)
+            p.curveTo(x0 + point * 0.3, yb, x0, yb + rh * 0.25, x0 - point * 0.15, yb + rh * 0.5)
+            p.curveTo(x0, yb + rh * 0.75, x0 + point * 0.3, y_top, x0 + point, y_top)
+            p.close()
+            c.drawPath(p, stroke=1, fill=1)
+            c.setStrokeColor(_cmyk(maroon))
+            c.setLineWidth(0.8 * s)
+            for sgn in (-1, 1):
+                ex = (x0 - point * 0.6) if sgn < 0 else (x1 + point * 0.6)
+                cy = yb + rh / 2.0
+                c.line(ex, cy, ex + sgn * 6.0 * mm * s, cy)
+                c.circle(ex + sgn * 2.0 * mm * s, cy + 1.2 * mm * s, 1.1 * mm * s, stroke=1, fill=0)
+                c.circle(ex + sgn * 4.2 * mm * s, cy - 1.0 * mm * s, 0.8 * mm * s, stroke=1, fill=0)
+            c.restoreState()
+            text(label, x0, y_top - rh * 0.16, rw, rh * 0.9, size / s, 7.0, white, bold=True, lead=1.05,
+                 role="section_label")
+            return yb
+
+        sections = list(req.patrika_sections or [])
+        if not sections and req.contact_info:
+            sections = [PatrikaSection(label="संपर्क", text=req.contact_info)]
+        if sections:
+            slot = (zone_top - zone_bot) / len(sections)
+            for idx, sec in enumerate(sections):
+                s_top = zone_top - idx * slot
+                y = section_label(sec.label, s_top - (0.006 * H if idx else 0.0))
+                if sec.title:
+                    y = text(sec.title, col_x, y - 0.005 * H, col_w, slot * 0.34, 16.0, 9.0, th["title"], bold=True,
+                             lead=1.15, role="section_title")
+                remaining = max(10.0, y - (s_top - slot) - 0.012 * H)
+                if sec.text:
+                    text(sec.text, col_x, y - 0.002 * H, col_w, remaining, 10.0, 6.8, th["body"], strong=True,
+                         lead=1.42, role="section_text")
+                if idx < len(sections) - 1:
+                    flourish(col_x + col_w / 2.0, s_top - slot + 0.004 * H, col_w * 0.36, gold)
+
+        # ---- Couple photo (transparent cutout anchored to the bottom bleed, else gold-framed photo) ----
+        if has_photo:
+            assert req.subject_photo_path is not None
+            img, has_alpha = self._load_rgba_asset(req.subject_photo_path, try_remove_bg=req.auto_remove_bg)
+            recorder = _BLUEPRINT_RECORDER.get()
+            trim_y1 = trim_y0 + H
+            if has_alpha:
+                if photo_left:
+                    box_x0, box_x1 = bleed_x0, X(0.53)
+                else:
+                    box_x0, box_x1 = X(0.47), bleed_x0 + bleed_w
+                floor_y = bleed_y0 if frame != "arch" else Y(0.968)
+                box_h = (zone_top + 0.03 * H) - floor_y
+                aspect = img.width / max(1, img.height)
+                dh = box_h
+                dw = dh * aspect
+                if dw > box_x1 - box_x0:
+                    dw = box_x1 - box_x0
+                    dh = dw / aspect
+                dx = box_x0 if photo_left else box_x1 - dw
+                dy = floor_y
+                buf = io.BytesIO()
+                img.save(buf, format="PNG")
+                sidecar = (
+                    Path(recorder["subject_png_path"]) if recorder is not None and "subject_png_path" in recorder else None
+                )
+                if sidecar is not None:
+                    sidecar.parent.mkdir(parents=True, exist_ok=True)
+                    sidecar.write_bytes(buf.getvalue())
+                buf.seek(0)
+                c.drawImage(ImageReader(buf), dx, dy, width=dw, height=dh, mask="auto")
+                if recorder is not None and sidecar is not None:
+                    recorder["layers"].append(
+                        {
+                            "page": recorder.get("current_page", 1),
+                            "layer_name": "Layer 2 - Couple Photo",
+                            "type": "raster_image",
+                            "file_path": sidecar.name,
+                            "x_mm": round((dx - trim_x0) / mm, 2),
+                            "y_mm": round((trim_y1 - (dy + dh)) / mm, 2),
+                            "width_mm": round(dw / mm, 2),
+                            "height_mm": round(dh / mm, 2),
+                        }
+                    )
+            else:
+                fw, fh = W * 0.42, zone_top - zone_bot
+                fx = X(0.05) if photo_left else X(0.53)
+                self._draw_rounded_image_thumb(
+                    c, req.subject_photo_path, fx, zone_bot, fw, fh,
+                    radius_pt=3.0 * mm * s, border_pt=2.4 * s, border_cmyk=gold, shadow_cmyk=None,
+                    role="couple_photo",
+                )
 
     def _render_tshirt_print_11x14(
         self,
@@ -4119,7 +5653,11 @@ class PrintDesignEngine:
                         bleed_h=bleed_h,
                         has_bg_image=page_has_bg,
                     )
-                elif req.subject_photo_path and page_num == 1:
+                elif (
+                    req.subject_photo_path
+                    and page_num == 1
+                    and not (req.template_name == "wedding_patrika" and req.patrika_style == "photo")
+                ):
                     resolved_text_zone = self._render_zero_drift_5layer(
                         c=c,
                         used_fonts=used_fonts,

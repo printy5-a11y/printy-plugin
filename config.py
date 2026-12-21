@@ -11,6 +11,8 @@ from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent
 FONTS_DIR = BASE_DIR / "fonts"
+ASSETS_DIR = BASE_DIR / "assets"
+PATRIKA_ASSETS_DIR = ASSETS_DIR / "patrika"
 OUTPUT_DIR = BASE_DIR / "output"
 UPLOADS_DIR = OUTPUT_DIR / "uploads"
 
