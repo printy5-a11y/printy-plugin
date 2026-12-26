@@ -456,16 +456,27 @@ def run_all_tests() -> None:
         "wedding-card-designer",
         "tshirt-print-designer",
         "prepress-qa-checker",
+        "flex-banner-designer",
+        "social-media-post-designer",
+        "multi-size-campaign-designer",
+        "vdp-batch-designer",
+        "coreldraw-cdr-bridge",
+        "print-size-dpi-checker",
+        "print-cost-estimator",
+        "color-palette-director",
+        "rgb-cmyk-converter",
+        "color-contrast-accessibility",
+        "color-separation-prepress",
     }
     assert set(found_skills.keys()) == expected_skills, f"Unexpected skills: {found_skills.keys()}"
     with tempfile.TemporaryDirectory() as tmp_skills_dir:
         installed = install_skills(target_dir=Path(tmp_skills_dir), force=True)
-        assert len(installed) == 7
+        assert len(installed) == len(expected_skills)
         assert (Path(tmp_skills_dir) / "_shared" / "design-bible.md").is_file()
         assert (Path(tmp_skills_dir) / "business-card-designer" / "references" / "card-layouts-and-finishes.md").is_file()
         for p in installed:
             assert (p / "SKILL.md").is_file()
-    print("[PASS] Skills discovery, _shared/design-bible.md & install_skills.py verified (7/7 skills)")
+    print(f"[PASS] Skills discovery, _shared/design-bible.md & install_skills.py verified ({len(expected_skills)}/{len(expected_skills)} skills)")
 
 
 if __name__ == "__main__":

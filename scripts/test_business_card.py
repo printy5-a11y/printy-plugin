@@ -239,13 +239,13 @@ def run_business_card_tests() -> None:
     # ------------------------------------------------------------------
     skills = discover_skills()
     assert "business-card-designer" in skills
-    assert len(skills) == 7
+    assert len(skills) == 18
     with tempfile.TemporaryDirectory() as tmp_sk:
         installed = install_skills(target_dir=Path(tmp_sk), force=True)
-        assert len(installed) == 7
+        assert len(installed) == 18
         assert (Path(tmp_sk) / "business-card-designer" / "SKILL.md").is_file()
         assert (Path(tmp_sk) / "business-card-designer" / "references" / "card-layouts-and-finishes.md").is_file()
-    print("[PASS] Verified business-card-designer skill discovery & installer (7/7 skills)")
+    print("[PASS] Verified business-card-designer skill discovery & installer (18/18 skills)")
     print("=== ALL BUSINESS CARD TESTS PASSED ===")
 
 

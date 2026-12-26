@@ -29,3 +29,6 @@ jobs:
       - name: Run security and MCP tests
         run: python scripts/test_security_and_mcp.py
 
+      - name: Run generation and skill installer tests
+        run: python test_generate.py
+

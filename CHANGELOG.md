@@ -1,5 +1,20 @@
 # Changelog (`CHANGELOG.md`)
 
+## [Unreleased]
+
+### Added
+- `skills/print-size-dpi-checker/`: Detailed raster effective-DPI guidance with bleed-aware pixel requirements, medium-specific targets, and clear limits around upscaling and full PDF prepress approval.
+- `skills/print-cost-estimator/`: Transparent indicative estimate workflow based on user-supplied vendor rates, with unit-cost arithmetic, explicit assumptions, and no invented live prices.
+- `skills/color-palette-director/`: Palette roles and color-harmony direction for print and digital work, with profile and proofing caveats.
+- `skills/rgb-cmyk-converter/`: Approximate arithmetic conversion guidance that distinguishes sRGB conversion from ICC-managed production conversion.
+- `skills/color-contrast-accessibility/`: Digital WCAG contrast calculation guidance plus separate print-legibility and color-only communication cautions.
+- `skills/color-separation-prepress/`: Process/spot color, black construction, ink limit, finishing plate, and printer-confirmation handoff checklist.
+
+### Changed
+- `skills/creative-director/SKILL.md`: Routes print-resolution and print-cost questions to the new specialist skills.
+- `skills/_shared/design-bible.md`: Documents the distinction between visual-area palette guidance, profile-based print color, digital contrast ratios, and spot plates.
+- README and installer tests now document and verify all 18 skills.
+
 ## [1.1.0] - 2026-12-08 — Production Security, SSRF, Sandboxing & MCP Hardening
 
 ### Added

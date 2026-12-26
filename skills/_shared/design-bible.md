@@ -45,6 +45,13 @@ Master reference for all AI print-design specialist skills (`creative-director`,
 
 > Note: The API accepts CMYK both in `0.0–1.0` (e.g., `[0.0, 0.88, 0.95, 0.0]`) and `0–100` percentages (e.g., `[0, 88, 95, 0]`).
 
+### Color Management, Contrast & Separation
+- The `60-30-10` rule describes approximate visual area for background, structural colors, and accent. It is a layout guide, not a formula for ink percentages.
+- sRGB/HEX-to-CMYK arithmetic is only an approximate starting point. Accurate print conversion depends on the printer's ICC profile, substrate, process, and rendering intent. Never describe an unprofiled conversion as a guaranteed match.
+- WCAG contrast ratios apply to known digital sRGB colors. They can guide screen legibility but cannot approve printed contrast. Paper, finish, lighting, and ink affect the physical result.
+- A process-CMYK approximation does not create a spot-color or specialty-finish plate. Confirm spot ink, foil, varnish, trapping, and overprint requirements with the print vendor.
+- Proof critical colors physically. Screen appearance and numeric CMYK values alone cannot guarantee press output.
+
 ---
 
 ## 3. Typography & Strict Devanagari (Marathi / Hindi) Rules

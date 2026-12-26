@@ -65,7 +65,13 @@ Production-ready Python backend API (**FastAPI**) and **MCP Server** (`fastmcp`)
 │   ├── multi-size-campaign-designer/SKILL.md
 │   ├── vdp-batch-designer/SKILL.md
 │   ├── coreldraw-cdr-bridge/SKILL.md
-│   └── prepress-qa-checker/SKILL.md
+│   ├── prepress-qa-checker/SKILL.md
+│   ├── print-size-dpi-checker/SKILL.md
+│   ├── print-cost-estimator/SKILL.md
+│   ├── color-palette-director/SKILL.md
+│   ├── rgb-cmyk-converter/SKILL.md
+│   ├── color-contrast-accessibility/SKILL.md
+│   └── color-separation-prepress/SKILL.md
 ├── test_generate.py   # End-to-end test suite + sample CMYK PDF generators
 ├── fonts/             # TrueType (.ttf) fonts (Noto Sans + Noto Sans Devanagari included/auto-fetched)
 ├── output/            # Generated .pdf and _bundle.zip exports
@@ -194,7 +200,7 @@ See [DEPLOYMENT.md](DEPLOYMENT.md), [SECURITY.md](SECURITY.md), and [CHATGPT_MCP
 
 ## Modular AI Agent Skills (`skills/`)
 
-The `skills/` folder provides 12 specialized, role-based `SKILL.md` agent skills wired directly to `generate_print_design`, `assess_face_drift_risk`, `generate_multi_size_campaign`, `generate_vdp_batch`, `export_to_coreldraw`, `list_print_templates`, and `validate_prepress`.
+The `skills/` folder provides 18 specialized, role-based `SKILL.md` agent skills. Most design and production skills use the project's generation, campaign, VDP, bridge, and prepress tools. Advisory skills include `print-size-dpi-checker`, `print-cost-estimator`, `color-palette-director`, `rgb-cmyk-converter`, `color-contrast-accessibility`, and `color-separation-prepress`. They clearly distinguish guidance and arithmetic from automated image analysis, ICC-managed conversion, calibrated proofing, or live vendor pricing, which the current API does not provide.
 
 | Skill | Role | Target Templates & Sizes | When to Use |
 | :--- | :--- | :--- | :--- |
@@ -210,6 +216,12 @@ The `skills/` folder provides 12 specialized, role-based `SKILL.md` agent skills
 | `vdp-batch-designer` | Variable Data Printing Specialist | `generate_vdp_batch` (CSV / JSON `{{placeholder}}`, up to 100 rows) | Personalized dealer flyers, certificates, invites, and multi-page press PDFs |
 | `coreldraw-cdr-bridge` | CorelDRAW COM Integration Operator | `export_to_coreldraw` (`<id>_blueprint.json` -> `.cdr`) | Windows 4-layer `.cdr` reconstruction and cross-platform coordinate dry-run checks |
 | `prepress-qa-checker` | Prepress Production Auditor | `validate_prepress` on any generated PDF | Auditing CMYK mode, bleed, 100% K crop marks, TIC <= 300%, and embedded TTF fonts before printing |
+| `print-size-dpi-checker` | Raster Resolution Adviser | Pixel dimensions against requested trim size, bleed, and medium | Checking effective DPI and minimum pixel dimensions before placing raster artwork |
+| `print-cost-estimator` | Indicative Print Estimator | User-supplied vendor rates, quantity, substrate, size, and finishing | Building a transparent estimate with shown calculations and exclusions |
+| `color-palette-director` | Brand & Campaign Color Direction | Brand brief, audience, medium, and palette roles | Developing a coherent palette and print-proofing guidance |
+| `rgb-cmyk-converter` | RGB-to-CMYK Adviser | Supplied HEX/sRGB values and optional printer ICC profile | Giving an approximate CMYK starting point and explaining profile limits |
+| `color-contrast-accessibility` | Contrast & Legibility Adviser | Foreground/background colors for screen or print | Reviewing digital WCAG contrast or print legibility with suitable caveats |
+| `color-separation-prepress` | Color Production Handoff Adviser | Process/spot requirements, substrate, profile, black, and vendor specs | Preparing a separation checklist and flagging items needing printer confirmation |
 
 ### 5-Layer Zero-Drift Print Compositing & Face Drift Risk API
 
