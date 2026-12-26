@@ -295,7 +295,16 @@ def reconstruct_cdr_from_blueprint(
     return dryrun_payload
 
 
+def _force_utf8_stdio() -> None:
+    """Emit UTF-8 regardless of the console code page (Windows cp1252 cannot encode Devanagari text)."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            reconfigure(encoding="utf-8", errors="backslashreplace")
+
+
 def main() -> int:
+    _force_utf8_stdio()
     parser = argparse.ArgumentParser(
         description="Reconstruct a native editable CorelDRAW (.cdr) document from a Plugin blueprint JSON."
     )

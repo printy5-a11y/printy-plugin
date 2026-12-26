@@ -58,8 +58,13 @@ Production-ready Python backend API (**FastAPI**) and **MCP Server** (`fastmcp`)
 │   │   ├── SKILL.md
 │   │   └── references/ (identity-lock-protocol.md, prompt-templates.md, zero-drift-fallback.md)
 │   ├── flyer-poster-designer/SKILL.md
+│   ├── flex-banner-designer/SKILL.md
+│   ├── social-media-post-designer/SKILL.md
 │   ├── wedding-card-designer/SKILL.md
 │   ├── tshirt-print-designer/SKILL.md
+│   ├── multi-size-campaign-designer/SKILL.md
+│   ├── vdp-batch-designer/SKILL.md
+│   ├── coreldraw-cdr-bridge/SKILL.md
 │   └── prepress-qa-checker/SKILL.md
 ├── test_generate.py   # End-to-end test suite + sample CMYK PDF generators
 ├── fonts/             # TrueType (.ttf) fonts (Noto Sans + Noto Sans Devanagari included/auto-fetched)
@@ -71,6 +76,8 @@ Production-ready Python backend API (**FastAPI**) and **MCP Server** (`fastmcp`)
 ---
 
 ## Local Setup & Run
+
+Contributions are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) for development setup, checks, and pull request guidance. The GitHub Actions workflow runs the security and MCP verification suite on pushes and pull requests targeting `main`.
 
 ### 1. Create a virtual environment & install dependencies
 
@@ -187,17 +194,22 @@ See [DEPLOYMENT.md](DEPLOYMENT.md), [SECURITY.md](SECURITY.md), and [CHATGPT_MCP
 
 ## Modular AI Agent Skills (`skills/`)
 
-The `skills/` folder provides 7 specialized, role-based `SKILL.md` agent skills wired directly to `generate_print_design`, `assess_face_drift_risk`, `list_print_templates`, and `validate_prepress`.
+The `skills/` folder provides 12 specialized, role-based `SKILL.md` agent skills wired directly to `generate_print_design`, `assess_face_drift_risk`, `generate_multi_size_campaign`, `generate_vdp_batch`, `export_to_coreldraw`, `list_print_templates`, and `validate_prepress`.
 
 | Skill | Role | Target Templates & Sizes | When to Use |
 | :--- | :--- | :--- | :--- |
 | `creative-director` | Lead Art Director & Router | All templates & sizes | Vague client briefs needing clarification, grid/whitespace discipline, and routing |
 | `business-card-designer` | Commercial Visiting & Business Card Specialist | 8 Card Archetypes (`92x54mm`, `93x56mm`, `54x92mm`, `56x93mm`) | Single-sided & double-sided visiting cards with Vector QR (`segno`), Spot UV/Gold Foil, and Marathi+English text |
 | `face-consistent-poster-designer` | Face-Consistent Prompt Architect & 5-Layer Compositor | 5-Layer Zero-Drift Pipeline (`A5`, `A4`, `1/8_demy`, `flex_custom`) | Any poster/banner/flyer featuring uploaded real person, couple, portrait, or owner photo(s) |
-| `flyer-poster-designer` | Commercial Print Designer | `modern_offer_flyer`, `minimal_event_poster`, `business_promo` (`A4`, `A5`, `1/8 Demy`) | Sales flyers, event posters, B2B promos, and handbills |
-| `wedding-card-designer` | Indian / Marathi Patrika Designer | `wedding_patrika` (`A5`, `A4`, `Custom`) | Marathi, Hindi, English, or bilingual wedding invitations with Devanagari fonts |
+| `flyer-poster-designer` | Commercial Print Designer | `modern_offer_flyer`, `minimal_event_poster`, `business_promo` (`A4`, `A5`, `1/8 Demy`, `1/4 Demy`) | Sales flyers, event posters, B2B promos, and handbills |
+| `flex-banner-designer` | Large-Format Outdoor Signage Specialist | `flex_banner` (`6x4ft`, `10x4_ft_flex`, custom ft up to ~16.4ft) | Shop-front flex boards, hoardings, and event backdrops (`150 DPI`, `25.4–50.8mm` bleed/patti margin) |
+| `social-media-post-designer` | Digital & Social Creative Designer | `ig_story_9x16`, `ig_post_4x5` (`bleed_mm=0.0`, `150 DPI`) | Instagram Stories, Reels covers, WhatsApp Status, and portrait Feed posts |
+| `wedding-card-designer` | Indian / Marathi Patrika Designer | `wedding_patrika` (`patrika_5x7`, `patrika_6x8`, classic & photo themes) | Marathi, Hindi, English, or bilingual wedding invitations with Devanagari fonts |
 | `tshirt-print-designer` | Apparel & Merch Designer | `tshirt_print_11x14` (`11x14` in, `Custom`) | Front/back T-shirt graphics, screen print & DTG layouts |
-| `prepress-qa-checker` | Prepress Production Auditor | `validate_prepress` on any generated PDF | Auditing CMYK mode, 3mm bleed, 100% K crop marks, and embedded TTF fonts before printing |
+| `multi-size-campaign-designer` | Campaign Auto-Resize Specialist | `generate_multi_size_campaign` (up to 12 sizes/ZIP) | Turning one brief into paper, card, flex, and social variants in one ZIP |
+| `vdp-batch-designer` | Variable Data Printing Specialist | `generate_vdp_batch` (CSV / JSON `{{placeholder}}`, up to 100 rows) | Personalized dealer flyers, certificates, invites, and multi-page press PDFs |
+| `coreldraw-cdr-bridge` | CorelDRAW COM Integration Operator | `export_to_coreldraw` (`<id>_blueprint.json` -> `.cdr`) | Windows 4-layer `.cdr` reconstruction and cross-platform coordinate dry-run checks |
+| `prepress-qa-checker` | Prepress Production Auditor | `validate_prepress` on any generated PDF | Auditing CMYK mode, bleed, 100% K crop marks, TIC <= 300%, and embedded TTF fonts before printing |
 
 ### 5-Layer Zero-Drift Print Compositing & Face Drift Risk API
 

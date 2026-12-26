@@ -214,6 +214,66 @@ def generate_print_design(
         default="none",
         description="Specialty press finish (emits 'Layer - Spot Finish' in blueprint for 'spot_uv'/'gold_foil').",
     ),
+    patrika_style: Literal["classic", "photo"] = Field(
+        default="classic",
+        description=(
+            "wedding_patrika only: 'classic' symmetric bordered card, or 'photo' traditional Marathi photo patrika "
+            "(corner pennants, bride/groom name columns, maroon 'शुभविवाह' badge = headline with ribbon = "
+            "subheadline, invitation note = body_text, labelled patrika_sections, couple photo = subject_photo_path)."
+        ),
+    ),
+    patrika_theme: Literal["haldi_watercolor", "peach_classic", "royal_maroon", "cinematic_mandap"] = Field(
+        default="haldi_watercolor",
+        description=(
+            "Photo patrika theme: 'haldi_watercolor' (yellow wash, pennants, cloud badge), 'peach_classic' "
+            "(peach paper, temple-arch frame, green details, maroon ribbon labels), 'royal_maroon' (maroon band "
+            "with gold drapes, cream scalloped arch), or 'cinematic_mandap' (dark emerald temple mandap, center-top "
+            "couple, stacked 3D gold names, scroll plaque, scalloped cream panel with tutari players)."
+        ),
+    ),
+    frame_style: Optional[Literal["panel", "arch", "scallop"]] = Field(
+        default=None, description="Photo patrika: override the theme frame."
+    ),
+    label_style: Optional[Literal["gold_pill", "maroon_ribbon"]] = Field(
+        default=None, description="Photo patrika: override the theme section-label style."
+    ),
+    photo_position: Literal["right", "left"] = Field(default="right", description="Photo patrika: couple photo side."),
+    name_order: Literal["bride_first", "groom_first"] = Field(
+        default="bride_first", description="Photo patrika: 'groom_first' puts the groom in the left column."
+    ),
+    muhurta_text: Optional[str] = Field(
+        default=None, description="Photo patrika: prominent date + muhurta line under the badge."
+    ),
+    bride_prefix: str = Field(default="चि.सौ.कां.", description="Photo patrika: bride honorific prefix."),
+    bride_name: Optional[str] = Field(default=None, description="Photo patrika: bride's first name (e.g. 'मीरा')."),
+    bride_details: Optional[str] = Field(
+        default=None, description="Photo patrika: bride's parents / village lines, newline separated."
+    ),
+    groom_prefix: str = Field(default="चि.", description="Photo patrika: groom honorific prefix."),
+    groom_name: Optional[str] = Field(default=None, description="Photo patrika: groom's first name (e.g. 'आदित्य')."),
+    groom_details: Optional[str] = Field(
+        default=None, description="Photo patrika: groom's parents / village lines, newline separated."
+    ),
+    badge_top_text: str = Field(default="यांचा", description="Photo patrika: small line above the badge headline."),
+    patrika_sections: Optional[list[dict[str, Any]]] = Field(
+        default=None,
+        description=(
+            "Photo patrika: up to 5 blocks [{label, title?, text}], e.g. "
+            "[{'label': 'स्थळ', 'title': 'श्री सोमेश्वर मंगल कार्यालय', 'text': 'खटव, ता. मिरज'}, "
+            "{'label': 'हळदी समारंभ', 'text': 'गुरुवार, दि. ३ डिसेंबर, सकाळी ९:३० वा.'}, "
+            "{'label': 'निमंत्रक', 'title': 'समस्त गायकवाड परिवार'}]."
+        ),
+    ),
+    corner_left_text: str = Field(default="शुभ\nविवाह\nनिमंत्रण", description="Photo patrika: top-left pennant text."),
+    corner_quote: Optional[str] = Field(default=None, description="Photo patrika: optional short verse on a top-right pennant."),
+    header_art_path: Optional[str] = Field(
+        default=None,
+        description="Photo patrika: built-in preset ('patrika:ganesh_gold'), uploaded asset name, or HTTP(S) URL of header art.",
+    ),
+    use_patrika_elements: bool = Field(
+        default=True,
+        description="wedding_patrika: include bundled original 300 DPI transparent PNG elements from assets/patrika/.",
+    ),
     filename_prefix: Optional[str] = Field(
         default=None,
         description="Optional custom filename prefix for output files.",
@@ -260,6 +320,25 @@ def generate_print_design(
         showcase_photo_path=showcase_photo_path,
         qr_data=qr_data,
         finish_type=finish_type,
+        patrika_style=patrika_style,
+        patrika_theme=patrika_theme,
+        frame_style=frame_style,
+        label_style=label_style,
+        photo_position=photo_position,
+        name_order=name_order,
+        muhurta_text=muhurta_text,
+        bride_prefix=bride_prefix,
+        bride_name=bride_name,
+        bride_details=bride_details,
+        groom_prefix=groom_prefix,
+        groom_name=groom_name,
+        groom_details=groom_details,
+        badge_top_text=badge_top_text,
+        patrika_sections=patrika_sections,
+        corner_left_text=corner_left_text,
+        corner_quote=corner_quote,
+        header_art_path=header_art_path,
+        use_patrika_elements=use_patrika_elements,
         filename_prefix=filename_prefix,
     )
     public_base_url = get_config().public_base_url

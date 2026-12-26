@@ -11,6 +11,7 @@ RUN pip install --no-cache-dir --upgrade pip && \
     pip install --no-cache-dir -r requirements.txt
 
 COPY fonts/ ./fonts/
+COPY assets/ ./assets/
 COPY scripts/ ./scripts/
 COPY skills/ ./skills/
 COPY bridge/ ./bridge/
