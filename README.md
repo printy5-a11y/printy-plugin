@@ -77,6 +77,8 @@ Production-ready Python backend API (**FastAPI**) and **MCP Server** (`fastmcp`)
 
 ## Local Setup & Run
 
+Contributions are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) for development setup, checks, and pull request guidance. The GitHub Actions workflow runs the security and MCP verification suite on pushes and pull requests targeting `main`.
+
 ### 1. Create a virtual environment & install dependencies
 
 **Windows (PowerShell):**
